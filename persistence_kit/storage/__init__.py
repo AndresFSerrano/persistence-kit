@@ -1,4 +1,4 @@
-from persistence_kit.storage.contracts import ObjectStorage, ValidatedUpload
+from persistence_kit.storage.contracts import ObjectStorage, UrlSigner, ValidatedUpload
 from persistence_kit.storage.errors import (
     StorageConfigError,
     StorageError,
@@ -23,13 +23,16 @@ _ROUTE_EXPORTS = {
     "build_local_export_storage_router",
     "serve_local_export",
     "serve_media_object",
+    "serve_local_media",
     "guess_export_media_type",
 }
 _S3_EXPORTS = {"S3ObjectStorage", "S3ExportStorageProvider"}
 _MEDIA_EXPORTS = {"MediaStorage"}
+_CDN_EXPORTS = {"CloudFrontUrlSigner"}
 
 __all__ = [
     "ObjectStorage",
+    "UrlSigner",
     "ValidatedUpload",
     "StorageError",
     "StorageConfigError",
@@ -41,6 +44,7 @@ __all__ = [
     "LocalExportStorageProvider",
     "S3ObjectStorage",
     "S3ExportStorageProvider",
+    "CloudFrontUrlSigner",
     "ExportStorage",
     "ExportStorageBuilder",
     "EXPORT_STORAGE_BUILDERS",
@@ -53,6 +57,7 @@ __all__ = [
     "build_local_export_storage_router",
     "serve_local_export",
     "serve_media_object",
+    "serve_local_media",
     "guess_export_media_type",
 ]
 
@@ -80,6 +85,12 @@ def __getattr__(name: str):
         from persistence_kit.storage import media
 
         value = getattr(media, name)
+        globals()[name] = value
+        return value
+    if name in _CDN_EXPORTS:
+        from persistence_kit.storage import cloudfront
+
+        value = getattr(cloudfront, name)
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

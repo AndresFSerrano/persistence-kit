@@ -176,6 +176,7 @@ pip install "persistence-kit[api,security,restclient]"
 | `security` | Memory identity provider and JWT verifier | fastapi, pyjwt, python-multipart |
 | `security-cognito` | The above plus AWS Cognito and JWKS | + boto3 |
 | `storage-s3` | S3 object storage adapter | boto3 |
+| `storage-cdn` | CloudFront signed URLs for media on S3 | boto3, cryptography |
 | `storage-routes` | FastAPI route to serve local exports | fastapi, python-multipart |
 | `dynamodb` | DynamoDB repository backend | boto3 |
 | `sqlite` | SQLite repository backend, for an app that runs on one machine | aiosqlite |
@@ -251,8 +252,9 @@ media = build_media_storage(
 data = await media.read_upload(file)
 ```
 
-`verify_signature=True` also checks the first bytes of PDF, PNG, JPEG, GIF and
-WebP files, so a file renamed to `.png` is rejected; other types are not checked.
+`verify_signature=True` also checks the first bytes of PDF, PNG, JPEG, GIF, WebP,
+MP4 (the `ftyp` box at byte 4) and WebVTT (`WEBVTT`, with or without a UTF-8 BOM)
+files, so a file renamed to `.png` is rejected; other types are not checked.
 It is off by default. `read_upload(file)` takes a FastAPI `UploadFile`, or
 anything with an async `read(size)` and a `content_type`, reads at most
 `max_bytes + 1` bytes, validates them and returns them.
@@ -295,6 +297,40 @@ redirecting, with the same type rules and a 404 for a missing key. Use it when t
 front fetches the file with `fetch` and its Content-Security-Policy only allows
 `connect-src 'self'`: the browser blocks the redirect to the bucket, and the bucket
 needs no CORS.
+
+#### Private media behind CloudFront
+
+For media a browser loads by itself, like a `<video>` or a `<track>`, which send
+no `Authorization` and need `Range` to seek, keep the bucket private and serve it
+through CloudFront with signed URLs. Set these and `generate_presigned_url(key,
+expires_in=...)` on an S3 media storage returns a CloudFront URL with a canned
+policy instead of an S3 one; CloudFront then handles `Range` and its cache:
+
+| Variable | What it is |
+| --- | --- |
+| `MEDIA_CDN_BASE_URL` | The CDN origin, such as `https://app.example.org`. Empty keeps the S3 URL |
+| `MEDIA_CDN_PATH_PREFIX` | Path before the object, such as `/media` (empty by default) |
+| `MEDIA_CDN_KEY_PAIR_ID` | ID of the CloudFront public key in the distribution's key group |
+| `MEDIA_CDN_PRIVATE_KEY` | Its RSA private key in PEM, unencrypted; `\n` may be escaped |
+
+The URL is `<MEDIA_CDN_BASE_URL><MEDIA_CDN_PATH_PREFIX>/<namespace>/<key>?Expires=…&Signature=…&Key-Pair-Id=…`,
+signed with RSA and SHA-1 as CloudFront asks. The object stays at `<namespace>/<key>`
+in the bucket, so the distribution maps the prefix to the bucket's root. With the
+base URL set, the other two are required and building the storage fails without
+them. Needs `[storage-cdn]`.
+
+On disk, `generate_presigned_url` gives `<PUBLIC_BASE_URL><LOCAL_MEDIA_URL_PATH>/<namespace>/<key>?token=…`,
+signed with `LOCAL_EXPORT_URL_SECRET` and valid for `expires_in` seconds.
+`LOCAL_MEDIA_URL_PATH` is `/media` by default. Mount a route there that calls
+`serve_local_media(storage, key, token)`: it answers 401 without a valid token for
+that key, 404 on S3 or for a missing file, and otherwise sends the file like
+`serve_media_object`, so the browser can seek with `Range`.
+
+```python
+@router.get("/media/clips/{key:path}")
+async def clip(key: str, token: str | None = None):
+    return await serve_local_media(clips, key, token)
+```
 
 FastAPI apps can mount `build_local_export_storage_router(...)` to serve local
 files, passing their settings provider, an optional current-user dependency, and

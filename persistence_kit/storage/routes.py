@@ -157,6 +157,28 @@ async def serve_media_object(
     return await _proxied_response(storage, key, media_type)
 
 
+async def serve_local_media(
+    storage: MediaStorage,
+    key: str,
+    token: str | None,
+    *,
+    media_type: str | None = None,
+) -> Response:
+    """Entrega un archivo en disco por la URL firmada que da `generate_presigned_url`.
+
+    Sin un `token` vigente para esa clave responde 401; con S3 la URL es la de S3 o la del CDN.
+    """
+    backend = storage.object_storage
+    if not isinstance(backend, LocalObjectStorage):
+        raise NotFoundException(detail="Archivo no encontrado.")
+    if not token or not backend.validate_download_token(key, token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="No tiene permisos para acceder a este recurso.",
+        )
+    return await serve_media_object(storage, key, media_type=media_type)
+
+
 async def _proxied_response(
     storage: MediaStorage,
     key: str,

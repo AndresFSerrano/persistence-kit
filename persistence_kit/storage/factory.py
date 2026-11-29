@@ -6,7 +6,7 @@ from persistence_kit.settings import (
     MediaStorageProvider,
     PersistenceKitSettings,
 )
-from persistence_kit.storage.contracts import ObjectStorage
+from persistence_kit.storage.contracts import ObjectStorage, UrlSigner
 from persistence_kit.storage.errors import StorageConfigError
 
 ExportStorage = ObjectStorage
@@ -76,21 +76,51 @@ def get_export_storage(settings: PersistenceKitSettings) -> ExportStorage:
 
 
 @lru_cache
-def _local_media_object_storage_cached(base_dir: str) -> ObjectStorage:
+def _local_media_object_storage_cached(
+    base_dir: str,
+    public_base_url: str,
+    signing_secret: str,
+    download_route_path: str,
+) -> ObjectStorage:
     from persistence_kit.storage.local import LocalObjectStorage
 
     return LocalObjectStorage(
         base_dir=base_dir,
-        public_base_url="",
-        signing_secret="not-used-for-public-media",
+        public_base_url=public_base_url,
+        signing_secret=signing_secret,
+        download_route_path=download_route_path,
+    )
+
+
+def _media_cdn_signer(
+    base_url: str, path_prefix: str, key_pair_id: str, private_key: str
+) -> UrlSigner | None:
+    if not base_url:
+        return None
+    from persistence_kit.storage.cloudfront import CloudFrontUrlSigner
+
+    return CloudFrontUrlSigner(
+        base_url=base_url,
+        key_pair_id=key_pair_id,
+        private_key=private_key,
+        path_prefix=path_prefix,
     )
 
 
 @lru_cache
-def _s3_media_object_storage_cached(bucket: str, region: str, prefix: str) -> ObjectStorage:
+def _s3_media_object_storage_cached(
+    bucket: str,
+    region: str,
+    prefix: str,
+    cdn_base_url: str = "",
+    cdn_path_prefix: str = "",
+    cdn_key_pair_id: str = "",
+    cdn_private_key: str = "",
+) -> ObjectStorage:
     from persistence_kit.storage.s3 import S3ObjectStorage
 
-    return S3ObjectStorage(bucket=bucket, region=region, prefix=prefix)
+    signer = _media_cdn_signer(cdn_base_url, cdn_path_prefix, cdn_key_pair_id, cdn_private_key)
+    return S3ObjectStorage(bucket=bucket, region=region, prefix=prefix, url_signer=signer)
 
 
 def _build_media_object_storage(
@@ -101,8 +131,12 @@ def _build_media_object_storage(
     if not namespace:
         raise StorageConfigError("El namespace de MediaStorage no puede estar vacío.")
     if settings.media_storage_provider == MediaStorageProvider.LOCAL:
+        url_path = settings.local_media_url_path.strip().strip("/")
         return _local_media_object_storage_cached(
-            f"{settings.local_media_storage_dir.rstrip('/')}/{namespace}"
+            f"{settings.local_media_storage_dir.rstrip('/')}/{namespace}",
+            (settings.public_base_url or "").rstrip("/"),
+            settings.local_export_url_secret,
+            f"/{url_path}/{namespace}" if url_path else f"/{namespace}",
         )
     if settings.media_storage_provider == MediaStorageProvider.S3:
         if not settings.aws_s3_media_bucket:
@@ -110,7 +144,13 @@ def _build_media_object_storage(
                 "Falta configuracion AWS_S3_MEDIA_BUCKET para el storage de media."
             )
         return _s3_media_object_storage_cached(
-            settings.aws_s3_media_bucket, settings.aws_region, namespace
+            settings.aws_s3_media_bucket,
+            settings.aws_region,
+            namespace,
+            settings.media_cdn_base_url or "",
+            settings.media_cdn_path_prefix,
+            settings.media_cdn_key_pair_id or "",
+            settings.media_cdn_private_key or "",
         )
     provider = getattr(
         settings.media_storage_provider, "value", settings.media_storage_provider

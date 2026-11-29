@@ -72,7 +72,12 @@ class PersistenceKitSettings(RepoSettings):
     # Media Storage (user-uploaded assets like product images, avatars, etc.)
     media_storage_provider: MediaStorageProvider = MediaStorageProvider.LOCAL
     local_media_storage_dir: str = ".local/media"
+    local_media_url_path: str = "/media"
     aws_s3_media_bucket: str | None = None
+    media_cdn_base_url: str | None = None
+    media_cdn_path_prefix: str = ""
+    media_cdn_key_pair_id: str | None = None
+    media_cdn_private_key: str | None = None
 
     # Cognito
     cognito_user_pool_id: str | None = None

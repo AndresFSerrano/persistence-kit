@@ -4,7 +4,7 @@ import asyncio
 import logging
 from pathlib import Path
 
-from persistence_kit.storage.contracts import DEFAULT_CONTENT_TYPE
+from persistence_kit.storage.contracts import DEFAULT_CONTENT_TYPE, UrlSigner
 from persistence_kit.storage.errors import (
     StorageConfigError,
     StorageError,
@@ -31,9 +31,17 @@ def _is_missing(exc: Exception) -> bool:
 
 
 class S3ObjectStorage:
-    def __init__(self, *, bucket: str, region: str, prefix: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        region: str,
+        prefix: str = "",
+        url_signer: UrlSigner | None = None,
+    ) -> None:
         if boto3 is None:
             raise StorageConfigError("Falta dependencia boto3 para integrar con S3.")
+        self._url_signer = url_signer
         self._bucket = bucket
         self._region = region
         normalized_prefix = prefix.strip("/")
@@ -130,6 +138,8 @@ class S3ObjectStorage:
 
     async def generate_presigned_url(self, key: str, expires_in: int = 3600) -> str:
         object_key = self._object_key(key)
+        if self._url_signer is not None:
+            return self._url_signer.sign(object_key, expires_in=expires_in)
 
         def _presign() -> str:
             return self._client.generate_presigned_url(
