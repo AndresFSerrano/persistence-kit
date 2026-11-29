@@ -37,6 +37,10 @@ class ObjectStorage(Protocol):
     async def list_keys(self, prefix: str = "") -> list[str]: ...
 
 
+class UrlSigner(Protocol):
+    def sign(self, object_key: str, *, expires_in: int) -> str: ...
+
+
 class UploadedFile(Protocol):
     @property
     def content_type(self) -> str | None: ...

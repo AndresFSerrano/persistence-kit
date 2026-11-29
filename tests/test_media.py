@@ -131,7 +131,15 @@ def test_media_exposes_its_limits(tmp_path: Path):
     assert media.verify_signature is False
 
 
-SIGNED_TYPES = ("application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp")
+SIGNED_TYPES = (
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "video/mp4",
+    "text/vtt",
+)
 
 VALID_CONTENT = (
     ("application/pdf", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"),
@@ -140,6 +148,10 @@ VALID_CONTENT = (
     ("image/gif", b"GIF87a\x01\x00\x01\x00"),
     ("image/gif", b"GIF89a\x01\x00\x01\x00"),
     ("image/webp", b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+    ("video/mp4", b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41"),
+    ("video/mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"),
+    ("text/vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nHola\n"),
+    ("text/vtt", b"\xef\xbb\xbfWEBVTT - Intro\r\n\r\n"),
 )
 
 INVALID_CONTENT = (
@@ -151,6 +163,12 @@ INVALID_CONTENT = (
     ("image/gif", b"GIF88a\x01\x00"),
     ("image/webp", b"RIFF\x24\x00\x00\x00WAVEfmt "),
     ("image/webp", b"RIFX\x24\x00\x00\x00WEBPVP8 "),
+    ("video/mp4", b"ftypisom\x00\x00\x02\x00"),
+    ("video/mp4", b"\x00\x00\x00\x20moovisom"),
+    ("video/mp4", b"\x1a\x45\xdf\xa3\x01\x00\x00\x00"),
+    ("text/vtt", b"1\n00:00:00,000 --> 00:00:01,000\nHola\n"),
+    ("text/vtt", b" WEBVTT\n"),
+    ("text/vtt", b"\xef\xbb\xbf1\n00:00:00,000"),
 )
 
 

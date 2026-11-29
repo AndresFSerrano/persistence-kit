@@ -19,6 +19,8 @@ CONTENT_SIGNATURES: dict[str, tuple[Signature, ...]] = {
     "image/jpeg": (((0, b"\xff\xd8\xff"),),),
     "image/gif": (((0, b"GIF87a"),), ((0, b"GIF89a"),)),
     "image/webp": (((0, b"RIFF"), (8, b"WEBP")),),
+    "video/mp4": (((4, b"ftyp"),),),
+    "text/vtt": (((0, b"WEBVTT"),), ((0, b"\xef\xbb\xbfWEBVTT"),)),
 }
 
 
@@ -40,6 +42,8 @@ class MediaStorage:
         "image/webp": "webp",
         "image/gif": "gif",
         "application/pdf": "pdf",
+        "video/mp4": "mp4",
+        "text/vtt": "vtt",
     }
     DEFAULT_ALLOWED_CONTENT_TYPES: tuple[str, ...] = (
         "image/jpeg",
