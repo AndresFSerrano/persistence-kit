@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Protocol
 
@@ -52,3 +53,16 @@ class UploadedFile(Protocol):
 class ValidatedUpload:
     data: bytes
     content_type: str
+
+
+class BytesUpload:
+    def __init__(self, data: bytes, content_type: str | None = None) -> None:
+        self._buffer = BytesIO(data)
+        self._content_type = content_type
+
+    @property
+    def content_type(self) -> str | None:
+        return self._content_type
+
+    async def read(self, size: int = -1) -> bytes:
+        return self._buffer.read(size)

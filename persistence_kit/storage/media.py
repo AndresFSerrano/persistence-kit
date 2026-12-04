@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Iterable
 
+from persistence_kit.storage.content_types import (
+    CONTENT_SIGNATURES,
+    ContentCheck,
+    Signature,
+    SignaturePart,
+    check_content,
+    normalize_content_type,
+)
 from persistence_kit.storage.contracts import (
     DEFAULT_CONTENT_TYPE,
     ObjectStorage,
@@ -10,29 +19,15 @@ from persistence_kit.storage.contracts import (
     ValidatedUpload,
 )
 
-SignaturePart = tuple[int, bytes]
-Signature = tuple[SignaturePart, ...]
+__all__ = [
+    "CONTENT_SIGNATURES",
+    "MediaStorage",
+    "Signature",
+    "SignaturePart",
+    "normalize_content_type",
+]
 
-CONTENT_SIGNATURES: dict[str, tuple[Signature, ...]] = {
-    "application/pdf": (((0, b"%PDF-"),),),
-    "image/png": (((0, b"\x89PNG\r\n\x1a\n"),),),
-    "image/jpeg": (((0, b"\xff\xd8\xff"),),),
-    "image/gif": (((0, b"GIF87a"),), ((0, b"GIF89a"),)),
-    "image/webp": (((0, b"RIFF"), (8, b"WEBP")),),
-    "video/mp4": (((4, b"ftyp"),),),
-    "text/vtt": (((0, b"WEBVTT"),), ((0, b"\xef\xbb\xbfWEBVTT"),)),
-}
-
-
-def _matches_signature(data: bytes, signature: Signature) -> bool:
-    return all(data.startswith(magic, offset) for offset, magic in signature)
-
-
-def _has_expected_signature(data: bytes, content_type: str) -> bool:
-    signatures = CONTENT_SIGNATURES.get(content_type)
-    if signatures is None:
-        return True
-    return any(_matches_signature(data, signature) for signature in signatures)
+logger = logging.getLogger(__name__)
 
 
 class MediaStorage:
@@ -66,9 +61,12 @@ class MediaStorage:
         self._public_base_url = (public_base_url or "").rstrip("/")
         self._url_prefix = "/" + url_prefix.strip("/")
         self._allowed_content_types = tuple(
-            allowed_content_types
-            if allowed_content_types is not None
-            else self.DEFAULT_ALLOWED_CONTENT_TYPES
+            normalize_content_type(content_type)
+            for content_type in (
+                allowed_content_types
+                if allowed_content_types is not None
+                else self.DEFAULT_ALLOWED_CONTENT_TYPES
+            )
         )
         self._max_bytes = max_bytes if max_bytes is not None else self.DEFAULT_MAX_BYTES
         self._verify_signature = verify_signature
@@ -93,9 +91,10 @@ class MediaStorage:
     def verify_signature(self) -> bool:
         return self._verify_signature
 
-    def validate_upload(self, data: bytes, content_type: str) -> None:
+    def validate_upload(self, data: bytes, content_type: str | None) -> None:
         from persistence_kit.api.exceptions import ValidationException
 
+        content_type = normalize_content_type(content_type)
         if not data:
             raise ValidationException("El archivo está vacío.")
         if content_type not in self._allowed_content_types:
@@ -108,14 +107,22 @@ class MediaStorage:
             raise ValidationException(
                 f"El archivo excede el tamaño máximo permitido de {max_mb}MB."
             )
-        if self._verify_signature and not _has_expected_signature(data, content_type):
+        if not self._verify_signature:
+            return
+        result = check_content(data, content_type)
+        if result is ContentCheck.MISMATCH:
             raise ValidationException(
                 f"El contenido del archivo no corresponde a su tipo ({content_type})."
+            )
+        if result is ContentCheck.UNVERIFIABLE:
+            logger.warning(
+                "Archivo de tipo %s aceptado sin revisar su contenido: no hay una firma conocida para ese tipo.",
+                content_type,
             )
 
     async def read_validated_upload(self, upload: UploadedFile) -> ValidatedUpload:
         data = await upload.read(self._max_bytes + 1)
-        content_type = upload.content_type or ""
+        content_type = normalize_content_type(upload.content_type)
         self.validate_upload(data, content_type)
         return ValidatedUpload(data=data, content_type=content_type)
 

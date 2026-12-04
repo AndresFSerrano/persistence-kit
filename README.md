@@ -252,12 +252,45 @@ media = build_media_storage(
 data = await media.read_upload(file)
 ```
 
-`verify_signature=True` also checks the first bytes of PDF, PNG, JPEG, GIF, WebP,
-MP4 (the `ftyp` box at byte 4) and WebVTT (`WEBVTT`, with or without a UTF-8 BOM)
-files, so a file renamed to `.png` is rejected; other types are not checked.
-It is off by default. `read_upload(file)` takes a FastAPI `UploadFile`, or
-anything with an async `read(size)` and a `content_type`, reads at most
-`max_bytes + 1` bytes, validates them and returns them.
+The declared type is compared without its parameters and in lower case, on the
+upload and in `allowed_content_types`: `audio/ogg; codecs=opus` is `audio/ogg`, and
+`Text/CSV; charset=utf-8` is `text/csv`.
+
+`verify_signature=True` also checks that the content is what its type says, so a
+file renamed to `.png` is rejected. It is off by default, and it works the same
+for any type:
+
+- Types in `CONTENT_SIGNATURES` are checked against those first bytes: PDF, PNG,
+  JPEG, GIF, WebP, MP4 (the `ftyp` box at byte 4), WebVTT and the legacy Office
+  files (`.doc`, `.xls`, `.ppt` and `.msg`, all OLE2 containers).
+- Any other type the [`filetype`](https://pypi.org/project/filetype/) detector
+  knows is checked against what it reads from the bytes: audio (Ogg, Opus,
+  MP3, M4A, AAC, AMR, WAV, FLAC), video (MP4, QuickTime, WebM, Matroska, AVI),
+  images, PDF, Office and OpenDocument files, archives and fonts. Types that share
+  a container pass for each other (`CONTENT_FAMILIES`): an Opus voice note in Ogg
+  passes as `audio/ogg` or `audio/opus`, an M4A as `audio/mp4` or `video/mp4`, a
+  `.docx` as `application/zip`. Synonyms such as `image/jpg` or `audio/x-wav` are
+  resolved with `CONTENT_ALIASES`.
+- Text types (`text/*`, JSON, XML, YAML, CSV and any `+json` or `+xml` type) must
+  be valid UTF-8 without NUL bytes.
+- A type with no known signature, such as `application/octet-stream`, still
+  passes, and a warning is logged so the gap shows up.
+
+To check a type the detector does not know, add its signatures:
+`CONTENT_SIGNATURES["model/gltf-binary"] = (((0, b"glTF"),),)` from
+`persistence_kit.storage.content_types`.
+
+`read_upload(file)` takes a FastAPI `UploadFile`, or anything with an async
+`read(size)` and a `content_type`, reads at most `max_bytes + 1` bytes, validates
+them and returns them. For bytes you already hold in memory, such as a file
+downloaded from a chat channel, wrap them in `BytesUpload` and nothing touches
+the disk:
+
+```python
+from persistence_kit.storage import BytesUpload
+
+upload = await media.read_validated_upload(BytesUpload(data, "audio/ogg; codecs=opus"))
+```
 
 When you also need the type, `read_validated_upload(file)` runs the same checks
 and returns a `ValidatedUpload`: the `data` and the `content_type` that passed
