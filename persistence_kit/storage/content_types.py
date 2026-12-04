@@ -125,6 +125,22 @@ def is_text_type(content_type: str) -> bool:
     )
 
 
+INLINE_CONTENT_TYPES = frozenset({"application/pdf"})
+INLINE_CONTENT_FAMILIES = ("image/", "audio/", "video/")
+
+
+def is_active_content(content_type: str | None) -> bool:
+    normalized = normalize_content_type(content_type)
+    return normalized == "text/html" or normalized.endswith(("/xml", "+xml"))
+
+
+def is_inline_content(content_type: str | None) -> bool:
+    normalized = canonical_content_type(content_type)
+    if is_active_content(normalized):
+        return False
+    return normalized in INLINE_CONTENT_TYPES or normalized.startswith(INLINE_CONTENT_FAMILIES)
+
+
 def is_plain_text(data: bytes) -> bool:
     if b"\x00" in data:
         return False

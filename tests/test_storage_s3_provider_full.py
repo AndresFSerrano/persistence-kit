@@ -115,6 +115,7 @@ async def test_upload_puts_object_to_s3(fake_s3_client: FakeS3Client):
             "Key": "reports/file.csv",
             "Body": b"a,b\n1,2\n",
             "ContentType": "text/csv",
+            "ContentDisposition": "attachment",
         }
     ]
 
@@ -145,6 +146,7 @@ async def test_upload_file_streams_file_to_s3(tmp_path: Path, fake_s3_client: Fa
             "Key": "reports/file.xlsx",
             "ExtraArgs": {
                 "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "ContentDisposition": "attachment",
             },
             "Body": b"fake-xlsx",
         }

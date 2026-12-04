@@ -272,9 +272,13 @@ for any type:
   `.docx` as `application/zip`. Synonyms such as `image/jpg` or `audio/x-wav` are
   resolved with `CONTENT_ALIASES`.
 - Text types (`text/*`, JSON, XML, YAML, CSV and any `+json` or `+xml` type) must
-  be valid UTF-8 without NUL bytes.
-- A type with no known signature, such as `application/octet-stream`, still
-  passes, and a warning is logged so the gap shows up.
+  be valid UTF-8 without NUL bytes. A CSV saved by Excel in Windows-1252 is
+  rejected; ask for UTF-8 or turn the check off for that storage.
+- Any other type that nothing above recognizes, such as `application/octet-stream`
+  or a custom `application/x-...`, is rejected, because its content cannot be
+  checked: "No es posible comprobar el contenido de un archivo de tipo ...". Since
+  3.29.0; before it passed with a warning. Register its signature, or keep that
+  storage with `verify_signature=False`, where nothing changes.
 
 To check a type the detector does not know, add its signatures:
 `CONTENT_SIGNATURES["model/gltf-binary"] = (((0, b"glTF"),),)` from
@@ -320,10 +324,23 @@ file to a browser, keep using `generate_presigned_url` or `serve_media_object`.
 
 `serve_media_object(storage, key)` sends the local file with its stored type, or
 redirects to a presigned URL on S3, which sends the type S3 stored. Pass
-`media_type=` to send another one. A stored HTML, SVG or other XML type goes out
-as an attachment, so it never renders on your API's origin. A local key with no file
-raises `NotFoundException`, so it stays a 404 when a use case wrapped in
+`media_type=` to send another one. A local key with no file raises
+`NotFoundException`, so it stays a 404 when a use case wrapped in
 `handle_service_errors` calls it.
+
+Every response the kit's routes send, on disk, through the proxy, the S3 redirect
+and `serve_local_export`, carries `X-Content-Type-Options: nosniff`, so the browser
+never guesses another type. Images, PDF, audio and video are shown inline; any
+other type, HTML, SVG and the rest of XML included, goes out as
+`Content-Disposition: attachment` with the key's file name, so it never renders on
+your API's origin. The type that decides it is the one sent, `media_type=` when you
+pass it. To show a file inline anyway, replace the header on the response you get
+back: `response.headers["Content-Disposition"] = "inline; ..."`.
+
+On S3, `upload` and `upload_file` store `Content-Disposition: attachment` in the
+object for those same types, so the presigned URL and CloudFront send it too.
+Objects uploaded before 3.29.0 keep their old headers. S3 cannot store `nosniff`
+in an object: add it with a CloudFront response headers policy.
 
 With `redirect=False` it reads the S3 object and sends it from your API instead of
 redirecting, with the same type rules and a 404 for a missing key. Use it when the

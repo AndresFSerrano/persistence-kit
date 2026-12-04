@@ -4,6 +4,7 @@ import asyncio
 import logging
 from pathlib import Path
 
+from persistence_kit.storage.content_types import is_inline_content
 from persistence_kit.storage.contracts import DEFAULT_CONTENT_TYPE, UrlSigner
 from persistence_kit.storage.errors import (
     StorageConfigError,
@@ -28,6 +29,13 @@ _MISSING_CODES = frozenset({"NoSuchKey", "404"})
 def _is_missing(exc: Exception) -> bool:
     response = getattr(exc, "response", None) or {}
     return response.get("Error", {}).get("Code") in _MISSING_CODES
+
+
+def object_headers(content_type: str) -> dict[str, str]:
+    headers = {"ContentType": content_type}
+    if not is_inline_content(content_type):
+        headers["ContentDisposition"] = "attachment"
+    return headers
 
 
 class S3ObjectStorage:
@@ -64,7 +72,7 @@ class S3ObjectStorage:
                 Bucket=self._bucket,
                 Key=object_key,
                 Body=data,
-                ContentType=content_type,
+                **object_headers(content_type),
             )
 
         logger.info("S3 upload iniciado bucket=%s key=%s", self._bucket, object_key)
@@ -91,7 +99,7 @@ class S3ObjectStorage:
                     Fileobj=file_obj,
                     Bucket=self._bucket,
                     Key=object_key,
-                    ExtraArgs={"ContentType": content_type},
+                    ExtraArgs=object_headers(content_type),
                 )
 
         logger.info(

@@ -16,6 +16,7 @@ from persistence_kit.storage import (
     get_export_storage,
     guess_export_media_type,
     serve_local_export,
+    serve_local_media,
     serve_media_object,
 )
 import persistence_kit.storage.factory as factory_mod
@@ -426,3 +427,188 @@ async def test_serve_media_object_without_redirect_answers_404_for_a_missing_key
 
     with pytest.raises(NotFoundException):
         await serve_media_object(storage, "abc/nada.png", redirect=False)
+
+
+DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+INLINE_TYPES = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "application/pdf",
+    "audio/ogg",
+    "audio/mpeg",
+    "video/mp4",
+    "video/webm",
+    "Image/PNG; foo=bar",
+]
+ATTACHMENT_TYPES = [
+    "application/octet-stream",
+    DOCX_TYPE,
+    "application/zip",
+    "application/msword",
+    "text/plain",
+    "text/csv",
+    "application/json",
+    "application/javascript",
+    "image/svg+xml",
+    "text/html",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", INLINE_TYPES)
+async def test_local_images_pdf_audio_and_video_are_shown_inline_with_nosniff(
+    tmp_path: Path, reset_media_factory_caches, content_type: str
+):
+    storage = _local_media(tmp_path)
+    await storage.upload("abc/archivo", b"x", content_type)
+
+    response = await serve_media_object(storage, "abc/archivo")
+
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ATTACHMENT_TYPES)
+async def test_local_files_of_any_other_type_go_out_as_attachments_with_nosniff(
+    tmp_path: Path, reset_media_factory_caches, content_type: str
+):
+    storage = _local_media(tmp_path)
+    await storage.upload("abc/archivo", b"x", content_type)
+
+    response = await serve_media_object(storage, "abc/archivo")
+
+    assert response.media_type == content_type
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"] == 'attachment; filename="archivo"'
+
+
+@pytest.mark.asyncio
+async def test_the_type_sent_decides_the_disposition(tmp_path: Path, reset_media_factory_caches):
+    storage = _local_media(tmp_path)
+    await storage.upload("abc/acta", b"%PDF-1.7", "application/pdf")
+
+    as_word = await serve_media_object(storage, "abc/acta", media_type=DOCX_TYPE)
+    as_pdf = await serve_media_object(storage, "abc/acta", media_type="application/pdf")
+
+    assert as_word.headers["content-disposition"] == 'attachment; filename="acta"'
+    assert "content-disposition" not in as_pdf.headers
+
+
+@pytest.mark.asyncio
+async def test_an_app_can_still_replace_the_default_disposition(tmp_path: Path, reset_media_factory_caches):
+    storage = _local_media(tmp_path)
+    await storage.upload("abc/acta.docx", b"PK", DOCX_TYPE)
+
+    response = await serve_media_object(storage, "abc/acta.docx", media_type=DOCX_TYPE)
+    response.headers["Content-Disposition"] = "inline; filename*=utf-8''acta.docx"
+
+    assert response.headers.getlist("content-disposition") == ["inline; filename*=utf-8''acta.docx"]
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.asyncio
+async def test_a_name_outside_ascii_is_encoded_in_the_attachment(tmp_path: Path, reset_media_factory_caches):
+    storage = _local_media(tmp_path)
+    await storage.upload("abc/año 1.docx", b"PK", DOCX_TYPE)
+
+    response = await serve_media_object(storage, "abc/año 1.docx")
+
+    assert response.headers["content-disposition"] == "attachment; filename*=utf-8''a%C3%B1o%201.docx"
+
+
+@pytest.mark.asyncio
+async def test_signed_local_media_is_sent_with_nosniff(tmp_path: Path, reset_media_factory_caches):
+    storage = _local_media(tmp_path)
+    await storage.upload("abc/nota.ogg", b"OggS", "audio/ogg")
+    token = storage.object_storage.generate_download_token("abc/nota.ogg")
+
+    response = await serve_local_media(storage, "abc/nota.ogg", token)
+
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_local_exports_are_sent_with_nosniff(tmp_path: Path):
+    settings = PersistenceKitSettings(local_export_storage_dir=str(tmp_path))
+    await get_export_storage(settings).upload("exports/test/report.csv", b"a,b", "text/csv")
+
+    response = await _serve_export(settings, "exports/test/report.csv")
+
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"] == 'attachment; filename="report.csv"'
+
+
+class _FakePresigner:
+    def generate_presigned_url(self, operation_name, *, Params, ExpiresIn):
+        return f"https://bucket.example.com/{Params['Key']}?sig=abc"
+
+
+def _fake_s3_factory(client):
+    def build(service_name, region_name):
+        return client
+
+    return build
+
+
+@pytest.mark.asyncio
+async def test_the_redirect_to_s3_is_sent_with_nosniff(monkeypatch, reset_media_factory_caches):
+    monkeypatch.setattr(s3_mod, "boto3", SimpleNamespace(client=_fake_s3_factory(_FakePresigner())))
+    settings = PersistenceKitSettings(
+        media_storage_provider="s3", aws_s3_media_bucket="my-media", aws_region="us-east-1"
+    )
+    storage = build_media_storage(settings, namespace="docs", url_prefix="/media/docs")
+
+    response = await serve_media_object(storage, "abc/acta.docx")
+
+    assert isinstance(response, RedirectResponse)
+    assert response.headers["location"] == "https://bucket.example.com/docs/abc/acta.docx?sig=abc"
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", INLINE_TYPES)
+async def test_proxied_images_pdf_audio_and_video_are_shown_inline(
+    monkeypatch, reset_media_factory_caches, content_type: str
+):
+    storage = _s3_media_storage(monkeypatch, {"signatures/abc/archivo": (b"x", content_type)})
+
+    response = await serve_media_object(storage, "abc/archivo", redirect=False)
+
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ATTACHMENT_TYPES)
+async def test_proxied_files_of_any_other_type_go_out_as_attachments(
+    monkeypatch, reset_media_factory_caches, content_type: str
+):
+    storage = _s3_media_storage(monkeypatch, {"signatures/abc/archivo": (b"x", content_type)})
+
+    response = await serve_media_object(storage, "abc/archivo", redirect=False)
+
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"] == 'attachment; filename="archivo"'
+
+
+@pytest.mark.asyncio
+async def test_a_proxied_file_sent_with_another_type_follows_that_type(monkeypatch, reset_media_factory_caches):
+    storage = _s3_media_storage(monkeypatch, {"signatures/abc/doc.bin": (b"%PDF", "application/octet-stream")})
+
+    as_pdf = await serve_media_object(storage, "abc/doc.bin", media_type="application/pdf", redirect=False)
+    as_word = await serve_media_object(storage, "abc/doc.bin", media_type=DOCX_TYPE, redirect=False)
+
+    assert "content-disposition" not in as_pdf.headers
+    assert as_word.headers["content-disposition"] == 'attachment; filename="doc.bin"'
+
+
+@pytest.mark.asyncio
+async def test_a_proxied_name_outside_ascii_is_encoded_in_the_attachment(monkeypatch, reset_media_factory_caches):
+    storage = _s3_media_storage(monkeypatch, {"signatures/abc/acta año.docx": (b"PK", DOCX_TYPE)})
+
+    response = await serve_media_object(storage, "abc/acta año.docx", redirect=False)
+
+    assert response.headers["content-disposition"] == "attachment; filename*=utf-8''acta%20a%C3%B1o.docx"

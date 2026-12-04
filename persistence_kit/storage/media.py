@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Iterable
 
@@ -26,8 +25,6 @@ __all__ = [
     "SignaturePart",
     "normalize_content_type",
 ]
-
-logger = logging.getLogger(__name__)
 
 
 class MediaStorage:
@@ -110,14 +107,13 @@ class MediaStorage:
         if not self._verify_signature:
             return
         result = check_content(data, content_type)
+        if result is ContentCheck.UNVERIFIABLE:
+            raise ValidationException(
+                f"No es posible comprobar el contenido de un archivo de tipo {content_type}."
+            )
         if result is ContentCheck.MISMATCH:
             raise ValidationException(
                 f"El contenido del archivo no corresponde a su tipo ({content_type})."
-            )
-        if result is ContentCheck.UNVERIFIABLE:
-            logger.warning(
-                "Archivo de tipo %s aceptado sin revisar su contenido: no hay una firma conocida para ese tipo.",
-                content_type,
             )
 
     async def read_validated_upload(self, upload: UploadedFile) -> ValidatedUpload:

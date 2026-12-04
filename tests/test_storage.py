@@ -145,6 +145,7 @@ async def test_s3_storage_uploads_bytes(fake_s3_client: FakeS3Client):
             "Key": "reports/file.csv",
             "Body": b"a,b\n1,2\n",
             "ContentType": "text/csv",
+            "ContentDisposition": "attachment",
         }
     ]
 
@@ -171,10 +172,48 @@ async def test_s3_storage_uploads_file(tmp_path: Path, fake_s3_client: FakeS3Cli
         {
             "Bucket": "exports",
             "Key": "reports/file.xlsx",
-            "ExtraArgs": {"ContentType": "application/vnd.test"},
+            "ExtraArgs": {"ContentType": "application/vnd.test", "ContentDisposition": "attachment"},
             "Body": b"fake-xlsx",
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type",
+    ["image/png", "application/pdf", "audio/ogg", "video/mp4", "Image/JPEG; q=1"],
+)
+async def test_s3_storage_lets_images_pdf_audio_and_video_show_inline(
+    tmp_path: Path, fake_s3_client: FakeS3Client, content_type: str
+):
+    source = tmp_path / "file"
+    source.write_bytes(b"x")
+    storage = S3ObjectStorage(bucket="media", region="us-east-1")
+
+    await storage.upload("a", b"x", content_type)
+    await storage.upload_file("b", source, content_type)
+
+    assert "ContentDisposition" not in fake_s3_client.put_calls[0]
+    assert fake_s3_client.upload_fileobj_calls[0]["ExtraArgs"] == {"ContentType": content_type}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/octet-stream", "text/html", "image/svg+xml", "application/zip", "text/plain"],
+)
+async def test_s3_storage_marks_anything_else_as_an_attachment(
+    tmp_path: Path, fake_s3_client: FakeS3Client, content_type: str
+):
+    source = tmp_path / "file"
+    source.write_bytes(b"x")
+    storage = S3ObjectStorage(bucket="media", region="us-east-1")
+
+    await storage.upload("a", b"x", content_type)
+    await storage.upload_file("b", source, content_type)
+
+    assert fake_s3_client.put_calls[0]["ContentDisposition"] == "attachment"
+    assert fake_s3_client.upload_fileobj_calls[0]["ExtraArgs"]["ContentDisposition"] == "attachment"
 
 
 @pytest.mark.asyncio
