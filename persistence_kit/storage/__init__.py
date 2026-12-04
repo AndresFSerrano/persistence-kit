@@ -1,4 +1,4 @@
-from persistence_kit.storage.contracts import ObjectStorage, UrlSigner, ValidatedUpload
+from persistence_kit.storage.contracts import BytesUpload, ObjectStorage, UrlSigner, ValidatedUpload
 from persistence_kit.storage.errors import (
     StorageConfigError,
     StorageError,
@@ -31,6 +31,7 @@ _MEDIA_EXPORTS = {"MediaStorage"}
 _CDN_EXPORTS = {"CloudFrontUrlSigner"}
 
 __all__ = [
+    "BytesUpload",
     "ObjectStorage",
     "UrlSigner",
     "ValidatedUpload",
