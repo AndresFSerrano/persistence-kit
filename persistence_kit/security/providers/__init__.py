@@ -4,6 +4,7 @@ __all__ = [
     "LocalKeyProvider",
     "MemoryKeyProvider",
     "MemorySecurityProvider",
+    "RepositoryIdentityProvider",
 ]
 
 _PROVIDERS = {
@@ -14,6 +15,10 @@ _PROVIDERS = {
     "MemorySecurityProvider": (
         "persistence_kit.security.providers.memory_security_provider",
         "MemorySecurityProvider",
+    ),
+    "RepositoryIdentityProvider": (
+        "persistence_kit.security.providers.repository_identity_provider",
+        "RepositoryIdentityProvider",
     ),
     "LocalKeyProvider": (
         "persistence_kit.security.providers.encryption_provider",

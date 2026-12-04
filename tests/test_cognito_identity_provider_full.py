@@ -1530,3 +1530,43 @@ async def test_list_all_users_requires_user_pool_id(monkeypatch):
 
     assert exc_info.value.status_code == 500
     assert "COGNITO_USER_POOL_ID" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cognito_code", "status_code", "code"),
+    [
+        (None, None, None),
+        ("NotAuthorizedException", 400, "INVALID_CURRENT_PASSWORD"),
+        ("InvalidPasswordException", 400, "INVALID_PASSWORD"),
+        ("LimitExceededException", 429, "TOO_MANY_PASSWORD_CHANGES"),
+        ("InternalErrorException", 400, "COGNITO_CHANGE_PASSWORD_FAILED"),
+    ],
+)
+async def test_change_password_calls_cognito_and_maps_its_errors(monkeypatch, cognito_code, status_code, code):
+    captured = {}
+
+    class FakeClient:
+        def change_password(self, **kwargs):
+            captured.update(kwargs)
+            if cognito_code:
+                raise _FakeCognitoError(cognito_code, "refused")
+            return {}
+
+    class FakeBoto3:
+        @staticmethod
+        def client(service_name, region_name):
+            return FakeClient()
+
+    monkeypatch.setattr(mod, "boto3", FakeBoto3)
+    provider = mod.CognitoIdentityProvider(region="us-east-1", user_pool_id="pool-1")
+
+    if cognito_code is None:
+        result = await provider.change_password(access_token="token", current_password="old", new_password="new")
+        assert "actualizada" in result.message
+    else:
+        with pytest.raises(HTTPException) as exc_info:
+            await provider.change_password(access_token="token", current_password="old", new_password="new")
+        assert exc_info.value.status_code == status_code
+        assert exc_info.value.detail["code"] == code
+    assert captured == {"PreviousPassword": "old", "ProposedPassword": "new", "AccessToken": "token"}

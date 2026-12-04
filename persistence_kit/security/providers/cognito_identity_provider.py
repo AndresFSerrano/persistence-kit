@@ -16,6 +16,7 @@ from persistence_kit.security.ports import IdentityProvider
 from persistence_kit.security.registration import (
     LoginResult,
     LogoutResult,
+    PasswordChangeResult,
     PasswordResetCodeRequestResult,
     PasswordResetConfirmResult,
     PasswordResetResult,
@@ -1298,6 +1299,66 @@ class CognitoIdentityProvider(IdentityProvider):
         if isinstance(username, str) and username.strip():
             return username.strip()
         return None
+
+    async def change_password(
+        self,
+        *,
+        access_token: str,
+        current_password: str,
+        new_password: str,
+    ) -> PasswordChangeResult:
+        def _change() -> None:
+            self._client.change_password(
+                PreviousPassword=current_password,
+                ProposedPassword=new_password,
+                AccessToken=access_token,
+            )
+
+        try:
+            await run_in_threadpool(_change)
+        except Exception as exc:
+            code, message = self._extract_cognito_error_data(exc)
+            if code == "NotAuthorizedException":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=self._build_error_detail(
+                        code="INVALID_CURRENT_PASSWORD",
+                        message="La contraseña actual no coincide.",
+                        cognito_code=code,
+                        cognito_message=message,
+                    ),
+                ) from exc
+            if code == "InvalidPasswordException":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=self._build_error_detail(
+                        code="INVALID_PASSWORD",
+                        message="La contraseña nueva no cumple la política.",
+                        cognito_code=code,
+                        cognito_message=message,
+                    ),
+                ) from exc
+            if code in ("LimitExceededException", "TooManyRequestsException"):
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=self._build_error_detail(
+                        code="TOO_MANY_PASSWORD_CHANGES",
+                        message="Demasiados intentos. Intenta nuevamente en unos minutos.",
+                        cognito_code=code,
+                        cognito_message=message,
+                    ),
+                ) from exc
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=self._build_error_detail(
+                    code="COGNITO_CHANGE_PASSWORD_FAILED",
+                    message="No fue posible cambiar la contraseña.",
+                    cognito_code=code,
+                    cognito_message=message,
+                ),
+            ) from exc
+
+        return PasswordChangeResult(message="Contraseña actualizada correctamente.")
 
     async def request_password_reset_code(
         self,

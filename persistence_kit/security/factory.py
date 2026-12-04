@@ -108,7 +108,72 @@ def _identity_provider_cached(
     )
 
 
+@lru_cache
+def _repository_identity_provider(
+    secret: str,
+    issuer: str,
+    access_ttl_seconds: int,
+    refresh_ttl_seconds: int,
+    lockout_attempts: int,
+    lockout_seconds: int,
+    reset_code_ttl_seconds: int,
+    password_min_length: int,
+    mail_reset_enabled: bool,
+) -> IdentityProvider:
+    from persistence_kit.repository_factory import get_repo
+    from persistence_kit.security.identity_records import (
+        IDENTITY_REFRESH_TOKEN_KEY,
+        IDENTITY_RESET_CODE_KEY,
+        IDENTITY_USER_KEY,
+        ensure_identity_entities_registered,
+    )
+    from persistence_kit.security.providers.repository_identity_provider import RepositoryIdentityProvider
+
+    ensure_identity_entities_registered()
+    mail_sender = None
+    if mail_reset_enabled:
+        from persistence_kit.mail.factory import get_mail_sender
+
+        mail_sender = get_mail_sender()
+    return RepositoryIdentityProvider(
+        users=get_repo(IDENTITY_USER_KEY),
+        refresh_tokens=get_repo(IDENTITY_REFRESH_TOKEN_KEY),
+        reset_codes=get_repo(IDENTITY_RESET_CODE_KEY),
+        jwt_secret=secret,
+        jwt_issuer=issuer,
+        access_ttl_seconds=access_ttl_seconds,
+        refresh_ttl_seconds=refresh_ttl_seconds,
+        lockout_attempts=lockout_attempts,
+        lockout_seconds=lockout_seconds,
+        reset_code_ttl_seconds=reset_code_ttl_seconds,
+        password_min_length=password_min_length,
+        mail_sender=mail_sender,
+    )
+
+
+def _identity_secret(settings: PersistenceKitSettings) -> str:
+    secret = settings.identity_jwt_secret or ""
+    if len(secret) < 32:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Falta configuracion IDENTITY_JWT_SECRET de al menos 32 caracteres.",
+        )
+    return secret
+
+
 def get_identity_provider(settings: PersistenceKitSettings) -> IdentityProvider:
+    if settings.auth_provider == AuthProvider.REPOSITORY:
+        return _repository_identity_provider(
+            _identity_secret(settings),
+            settings.identity_jwt_issuer,
+            settings.identity_access_ttl_seconds,
+            settings.identity_refresh_ttl_seconds,
+            settings.identity_lockout_attempts,
+            settings.identity_lockout_seconds,
+            settings.identity_reset_code_ttl_seconds,
+            settings.identity_password_min_length,
+            settings.identity_mail_reset_enabled,
+        )
     return _identity_provider_cached(
         settings.auth_provider.value,
         settings.aws_region,
@@ -158,7 +223,16 @@ def _token_verifier_cached(
     )
 
 
+@lru_cache
+def _repository_token_verifier(secret: str, issuer: str) -> TokenVerifier:
+    from persistence_kit.security.token_verifiers.memory_jwt_verifier import MemoryJwtVerifier
+
+    return MemoryJwtVerifier(secret=secret, issuer=issuer, accepted_token_use=("access",))
+
+
 def get_token_verifier(settings: PersistenceKitSettings) -> TokenVerifier:
+    if settings.auth_provider == AuthProvider.REPOSITORY:
+        return _repository_token_verifier(_identity_secret(settings), settings.identity_jwt_issuer)
     return _token_verifier_cached(
         settings.auth_provider.value,
         settings.aws_region,

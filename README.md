@@ -405,7 +405,8 @@ verifier = MemoryJwtVerifier(secret="dev-secret-with-enough-length", issuer="loc
 ```
 
 Two protocols, `IdentityProvider` and `TokenVerifier`, with a memory pair for
-tests and local work and a Cognito pair for real deployments. Registration,
+tests and local work, a Cognito pair for real deployments, and a provider that
+keeps email and password users in your own database. Registration,
 login, and password-reset results come back as dataclasses, not raw dicts.
 `get_identity_provider(settings)` and `get_token_verifier(settings)` build the
 right pair from your settings.
@@ -414,6 +415,55 @@ Your roles, authorization policies and route permission matrices stay in your
 application. The kit only answers "who is this".
 
 Needs `[security]`, or `[security-cognito]` for Cognito.
+
+### Email and password, stored with your repositories
+
+`RepositoryIdentityProvider` is the third `IdentityProvider`: users live in your own
+database through the kit's repositories (memory, SQLite, Postgres or Mongo), so they
+survive a restart, and moving to Cognito later is a settings change.
+
+```python
+from persistence_kit.security import get_identity_provider, get_token_verifier
+
+identity = get_identity_provider(settings)
+await identity.sign_up_user(email="ana@example.org", password="a-long-password")
+await identity.set_user_enabled(username="ana@example.org", enabled=True)
+tokens = await identity.authenticate_user(email="ana@example.org", password="a-long-password")
+claims = get_token_verifier(settings).verify(tokens.access_token)
+```
+
+With `AUTH_PROVIDER=repository` the factories build it on the repositories
+`identity_user`, `identity_refresh_token` and `identity_reset_code`, registered on
+first use; call `register_identity_entities()` in your `register_defaults()` to
+register them yourself. DynamoDB is not supported, because the refresh tokens are
+looked up by user and by session.
+
+- **Passwords:** `hashlib.scrypt` (n = 2^15, r = 8, p = 1) with a random salt, compared
+  in constant time. A login against an unknown email spends the same work, and a
+  hash made with weaker parameters is upgraded on the next good login.
+- **Tokens:** HS256, signed with `IDENTITY_JWT_SECRET` (at least 32 characters). The
+  access token is short (`IDENTITY_ACCESS_TTL_SECONDS`, 15 minutes) and is the only
+  one the verifier accepts. Every refresh rotates the refresh token and stores it;
+  presenting one that was already rotated closes that whole session
+  (`REFRESH_TOKEN_REUSED`), and logout closes only its own session. Access tokens are
+  not checked against the store, so a disabled user keeps a valid access token until
+  it expires.
+- **Lockout:** after `IDENTITY_LOCKOUT_ATTEMPTS` wrong passwords in a row (5) the
+  account answers 429 `ACCOUNT_LOCKED`, with `Retry-After`, for
+  `IDENTITY_LOCKOUT_SECONDS` (900), even with the right password. A good login
+  clears the count. It is stored on the user, so it holds across replicas and
+  restarts; the [login lockout](#login-lockout) by address can sit in front of it.
+- **Change and reset:** `change_password(access_token=..., current_password=...,
+  new_password=...)` is now part of `IdentityProvider` (Cognito and memory implement
+  it too). An administrator's `reset_user_password(username=...)` returns a one-time
+  `temporary_password` in the result. Both close every session of the user.
+- **Reset by mail:** with `IDENTITY_MAIL_RESET_ENABLED=true`,
+  `request_password_reset_code(login=...)` mails a single-use code through
+  `get_mail_sender()` and `confirm_password_reset(...)` takes it. The code is stored
+  hashed, lasts `IDENTITY_RESET_CODE_TTL_SECONDS` and dies after 5 wrong tries. The
+  answer is the same whether the user exists or not.
+- **New users** start disabled, as with the other providers. The username is the
+  email in lower case. Passwords need `IDENTITY_PASSWORD_MIN_LENGTH` characters (10).
 
 ### Auth rate limit
 
@@ -792,6 +842,12 @@ encrypted envelopes on its own, and every deploy would reset them. `dev` and
 | `AUTH_RATE_LIMIT_ENABLED` | Turns the auth rate limit and the login lockout on or off. Off by default in `local`, on elsewhere; `production` refuses `false` |
 | `AUTH_LOCKOUT_PAIR_ATTEMPTS`, `AUTH_LOCKOUT_USER_ATTEMPTS`, `AUTH_LOCKOUT_CLIENT_ATTEMPTS` | Failed logins before the login lockout blocks a username from one address (5), a username from anywhere (20) and an address (20). `0` turns that scope off |
 | `AUTH_LOCKOUT_SECONDS` | How long the login lockout lasts, `900` by default |
+| `AUTH_PROVIDER` | `memory` (default), `cognito` or `repository` |
+| `IDENTITY_JWT_SECRET`, `IDENTITY_JWT_ISSUER` | Signing secret (at least 32 characters, required by `repository`) and issuer of its tokens |
+| `IDENTITY_ACCESS_TTL_SECONDS`, `IDENTITY_REFRESH_TTL_SECONDS` | Life of the access token (`900`) and of the refresh token (`1209600`, 14 days) |
+| `IDENTITY_LOCKOUT_ATTEMPTS`, `IDENTITY_LOCKOUT_SECONDS` | Wrong passwords in a row before the account locks (`5`, `0` turns it off) and how long it stays locked (`900`) |
+| `IDENTITY_PASSWORD_MIN_LENGTH` | Shortest password accepted, `10` by default |
+| `IDENTITY_MAIL_RESET_ENABLED`, `IDENTITY_RESET_CODE_TTL_SECONDS` | Mail the reset code through `MAIL_BACKEND` (`false` by default) and how long it lasts (`900`) |
 | `TRUSTED_PROXY_HOPS` | Proxies in front of the app that append to `X-Forwarded-For`. The auth rate limit counts the address the outermost one saw, so a forged header does not open a new bucket. `1` by default (one load balancer), `2` behind CloudFront and an ALB, `0` with no proxy |
 | `MONGO_DSN`, `MONGO_DB` | Mongo connection |
 | `POSTGRES_DSN` | Full DSN, if you prefer it to the pieces below |
@@ -931,7 +987,7 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **901 tests passing** (version 3.24.0). Async tests use
+Current baseline: **1224 tests passing** (version 3.30.0). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is

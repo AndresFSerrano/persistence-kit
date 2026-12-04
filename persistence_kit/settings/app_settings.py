@@ -11,6 +11,7 @@ from persistence_kit.settings.parsers import parse_str_map, split_csv_list
 class AuthProvider(str, Enum):
     MEMORY = "memory"
     COGNITO = "cognito"
+    REPOSITORY = "repository"
 
 
 class ExportStorageProvider(str, Enum):
@@ -63,6 +64,15 @@ class PersistenceKitSettings(RepoSettings):
     auth_lockout_client_attempts: int = 20
     auth_lockout_seconds: int = 900
     trusted_proxy_hops: int = Field(default=1, ge=0)
+    identity_jwt_secret: str | None = None
+    identity_jwt_issuer: str = "persistence-kit"
+    identity_access_ttl_seconds: int = Field(default=900, gt=0)
+    identity_refresh_ttl_seconds: int = Field(default=1_209_600, gt=0)
+    identity_lockout_attempts: int = Field(default=5, ge=0)
+    identity_lockout_seconds: int = Field(default=900, ge=0)
+    identity_reset_code_ttl_seconds: int = Field(default=900, gt=0)
+    identity_password_min_length: int = Field(default=10, ge=1)
+    identity_mail_reset_enabled: bool = False
 
     # Export Storage
     export_storage_provider: ExportStorageProvider = ExportStorageProvider.LOCAL

@@ -537,3 +537,30 @@ async def test_delete_user_removes_disabled_user():
 
     page = await provider.list_users(page=1, page_size=20)
     assert all(user.username != "auxiliar" for user in page.users)
+
+
+@pytest.mark.asyncio
+async def test_change_password_checks_the_current_one_and_the_token():
+    provider = _build_provider()
+    await provider.sign_up_user(email="docente@udea.edu.co", password="password123")
+    await provider.set_user_enabled(username="docente", enabled=True)
+    login = await provider.authenticate_user(email="docente@udea.edu.co", password="password123")
+
+    with pytest.raises(HTTPException) as wrong:
+        await provider.change_password(access_token=login.access_token, current_password="nope", new_password="nueva-123")
+    with pytest.raises(HTTPException) as refresh:
+        await provider.change_password(access_token=login.refresh_token, current_password="password123", new_password="nueva-123")
+    with pytest.raises(HTTPException) as garbage:
+        await provider.change_password(access_token="garbage", current_password="password123", new_password="nueva-123")
+    result = await provider.change_password(
+        access_token=login.access_token, current_password="password123", new_password="nueva-123"
+    )
+
+    assert wrong.value.status_code == 400 and wrong.value.detail["code"] == "INVALID_CURRENT_PASSWORD"
+    assert refresh.value.status_code == garbage.value.status_code == 401
+    assert "actualizada" in result.message
+    assert (await provider.authenticate_user(email="docente@udea.edu.co", password="nueva-123")).access_token
+    await provider.delete_user(username="docente")
+    with pytest.raises(HTTPException) as missing:
+        await provider.change_password(access_token=login.access_token, current_password="nueva-123", new_password="x-123")
+    assert missing.value.status_code == 404

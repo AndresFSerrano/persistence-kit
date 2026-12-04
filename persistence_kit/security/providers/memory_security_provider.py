@@ -14,6 +14,7 @@ from persistence_kit.security.ports import IdentityProvider
 from persistence_kit.security.registration import (
     LoginResult,
     LogoutResult,
+    PasswordChangeResult,
     PasswordResetCodeRequestResult,
     PasswordResetConfirmResult,
     PasswordResetResult,
@@ -409,6 +410,48 @@ class MemorySecurityProvider(IdentityProvider):
             expires_in=self._token_ttl_seconds,
             token_type="Bearer",
         )
+
+    async def change_password(
+        self,
+        *,
+        access_token: str,
+        current_password: str,
+        new_password: str,
+    ) -> PasswordChangeResult:
+        try:
+            payload = self._decode_token(access_token)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token inválido o expirado.",
+            ) from exc
+        if payload.get("token_use") != "access":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="token_use inválido.",
+            )
+        username = str(payload.get("sub", "")).strip().lower()
+        with self._lock:
+            user = self._users_by_username.get(username)
+            if user is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Usuario no encontrado.",
+                )
+            current_hash = self._hash_password(current_password, user.password_salt)
+            if not hmac.compare_digest(user.password_hash, current_hash):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "INVALID_CURRENT_PASSWORD",
+                        "message": "La contraseña actual no coincide.",
+                    },
+                )
+            salt = self._new_salt()
+            user.password_salt = salt
+            user.password_hash = self._hash_password(new_password, salt)
+
+        return PasswordChangeResult(message="Contraseña actualizada correctamente.")
 
     async def request_password_reset_code(
         self,
