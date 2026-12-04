@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
@@ -12,6 +13,7 @@ from starlette.responses import Response
 
 from persistence_kit.api.exceptions import NotFoundException
 from persistence_kit.settings import PersistenceKitSettings
+from persistence_kit.storage.content_types import is_inline_content
 from persistence_kit.storage.contracts import DEFAULT_CONTENT_TYPE
 from persistence_kit.storage.errors import StorageConfigError, StorageNotFoundError
 from persistence_kit.storage.factory import get_export_storage
@@ -19,6 +21,7 @@ from persistence_kit.storage.local import LocalExportStorageProvider, LocalObjec
 from persistence_kit.storage.media import MediaStorage
 
 SettingsProvider = Callable[[], PersistenceKitSettings]
+NOSNIFF_HEADERS = {"X-Content-Type-Options": "nosniff"}
 CurrentUserDependency = Callable[..., Any]
 ExportDownloadAuthorizer = Callable[[str, Any], None | Awaitable[None]]
 
@@ -90,6 +93,7 @@ async def serve_local_export(
         path=file_path,
         filename=file_path.name,
         media_type=await _export_media_type(storage, key, file_path),
+        headers=NOSNIFF_HEADERS,
     )
 
 
@@ -141,19 +145,20 @@ async def serve_media_object(
 
     En disco manda el archivo. En S3 redirige a una URL firmada; con `redirect=False`
     lo lee y lo entrega desde la API, para un front que lo pide con `fetch` y no deja
-    conectarse a otros orígenes (`connect-src 'self'`).
+    conectarse a otros orígenes (`connect-src 'self'`). Siempre manda
+    `X-Content-Type-Options: nosniff`, y todo lo que no sea imagen, PDF, audio o video
+    sale como adjunto.
     """
     backend = storage.object_storage
     if isinstance(backend, LocalObjectStorage):
         file_path = backend.get_file_path(key)
         if not file_path.is_file():
             raise NotFoundException(detail="Archivo no encontrado.")
-        if media_type:
-            return FileResponse(path=file_path, media_type=media_type)
-        return await _stored_type_response(backend, key, file_path)
+        content_type = media_type or await backend.content_type_of(key)
+        return _file_response(file_path, content_type)
     if redirect:
         presigned_url = await storage.generate_presigned_url(key)
-        return RedirectResponse(url=presigned_url)
+        return RedirectResponse(url=presigned_url, headers=NOSNIFF_HEADERS)
     return await _proxied_response(storage, key, media_type)
 
 
@@ -189,23 +194,25 @@ async def _proxied_response(
         content_type = media_type or await storage.object_storage.content_type_of(key)
     except StorageNotFoundError as exc:
         raise NotFoundException(detail="Archivo no encontrado.") from exc
-    headers = {}
-    if not media_type and _renders_active_content(content_type):
-        headers["Content-Disposition"] = f'attachment; filename="{Path(key).name}"'
+    headers = dict(NOSNIFF_HEADERS)
+    if not is_inline_content(content_type):
+        headers["Content-Disposition"] = _attachment(Path(key).name)
     return Response(content=data, media_type=content_type, headers=headers)
 
 
-async def _stored_type_response(
-    backend: LocalObjectStorage,
-    key: str,
-    file_path: Path,
-) -> FileResponse:
-    stored_type = await backend.content_type_of(key)
-    if _renders_active_content(stored_type):
-        return FileResponse(path=file_path, media_type=stored_type, filename=file_path.name)
-    return FileResponse(path=file_path, media_type=stored_type)
+def _file_response(file_path: Path, content_type: str) -> FileResponse:
+    if is_inline_content(content_type):
+        return FileResponse(path=file_path, media_type=content_type, headers=NOSNIFF_HEADERS)
+    return FileResponse(
+        path=file_path,
+        media_type=content_type,
+        filename=file_path.name,
+        headers=NOSNIFF_HEADERS,
+    )
 
 
-def _renders_active_content(content_type: str) -> bool:
-    base_type = content_type.split(";", 1)[0].strip().lower()
-    return base_type == "text/html" or base_type.endswith(("/xml", "+xml"))
+def _attachment(file_name: str) -> str:
+    quoted = quote(file_name)
+    if quoted != file_name:
+        return f"attachment; filename*=utf-8''{quoted}"
+    return f'attachment; filename="{file_name}"'

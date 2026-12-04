@@ -1,5 +1,4 @@
 import io
-import logging
 import struct
 import wave
 import zipfile
@@ -192,8 +191,10 @@ REJECTED = (
 
 UNVERIFIABLE = (
     ("application/octet-stream", b"\x01\x02\x03 bytes sin firma"),
+    ("application/octet-stream", PDF),
     ("application/x-renglon-custom", b"cualquier cosa"),
     ("model/gltf-binary", b"glTF\x02\x00\x00\x00"),
+    ("Application/X-Renglon-Custom; v=2", b"cualquier cosa"),
 )
 
 
@@ -235,26 +236,51 @@ def test_unverified_media_still_accepts_any_content(tmp_path: Path, content_type
 
 
 @pytest.mark.parametrize(("content_type", "data"), UNVERIFIABLE)
-def test_a_type_without_known_signature_passes_with_a_warning(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, content_type: str, data: bytes
-):
-    media = _media(tmp_path, (content_type,))
+def test_verified_media_rejects_a_type_no_detector_recognizes(tmp_path: Path, content_type: str, data: bytes):
+    normalized = normalize_content_type(content_type)
+    media = _media(tmp_path, (normalized,))
 
-    with caplog.at_level(logging.WARNING, logger="persistence_kit.storage.media"):
+    with pytest.raises(ValidationException) as exc:
         media.validate_upload(data, content_type)
 
-    assert [record.levelno for record in caplog.records] == [logging.WARNING]
-    assert content_type in caplog.records[0].getMessage()
+    assert check_content(data, content_type) is ContentCheck.UNVERIFIABLE
+    assert exc.value.detail == f"No es posible comprobar el contenido de un archivo de tipo {normalized}."
 
 
-def test_a_checked_type_logs_no_warning(tmp_path: Path, caplog: pytest.LogCaptureFixture):
-    media = _media(tmp_path, ("audio/ogg", "text/plain"))
+@pytest.mark.parametrize(("content_type", "data"), UNVERIFIABLE)
+def test_unverified_media_still_accepts_a_type_no_detector_recognizes(
+    tmp_path: Path, content_type: str, data: bytes
+):
+    media = _media(tmp_path, (normalize_content_type(content_type),), verify_signature=False)
 
-    with caplog.at_level(logging.WARNING, logger="persistence_kit.storage.media"):
-        media.validate_upload(OGG_OPUS, "audio/ogg")
-        media.validate_upload(b"hola", "text/plain")
+    media.validate_upload(data, content_type)
 
-    assert caplog.records == []
+
+@pytest.mark.asyncio
+async def test_rejected_uploads_are_never_stored(tmp_path: Path):
+    media = _media(tmp_path, ("application/octet-stream", "audio/ogg"))
+
+    for data, content_type in ((b"\x01\x02", "application/octet-stream"), (PNG, "audio/ogg")):
+        with pytest.raises(ValidationException):
+            await media.read_validated_upload(BytesUpload(data, content_type))
+
+    assert [path for path in tmp_path.rglob("*") if path.is_file()] == []
+
+
+@pytest.mark.parametrize(
+    ("content_type", "data"),
+    [
+        ("text/plain", "Hola, ¿cómo vas?\n".encode("utf-8")),
+        ("text/markdown", "# Título\n".encode("utf-8")),
+        ("application/x-ndjson", b'{"a": 1}\n'),
+        ("application/vnd.renglon+json", b'{"ok": true}'),
+        ("application/atom+xml", b"<feed/>"),
+    ],
+)
+def test_valid_text_is_the_only_unsigned_content_that_passes(tmp_path: Path, content_type: str, data: bytes):
+    media = _media(tmp_path, (content_type,))
+
+    media.validate_upload(data, content_type)
 
 
 @pytest.mark.parametrize(
@@ -397,18 +423,15 @@ async def test_validated_bytes_from_memory_can_be_stored_with_their_type(tmp_pat
     assert await media.read("docs/a") == DOCX_FILE
 
 
-def test_a_registered_signature_makes_a_custom_type_checkable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-):
+def test_a_registered_signature_makes_a_custom_type_checkable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(content_types.CONTENT_SIGNATURES, "model/gltf-binary", (((0, b"glTF"),),))
     media = _media(tmp_path, ("model/gltf-binary",))
 
-    with caplog.at_level(logging.WARNING, logger="persistence_kit.storage.media"):
-        media.validate_upload(b"glTF\x02\x00\x00\x00", "model/gltf-binary")
-    with pytest.raises(ValidationException):
+    media.validate_upload(b"glTF\x02\x00\x00\x00", "model/gltf-binary")
+    with pytest.raises(ValidationException) as exc:
         media.validate_upload(b"PLY\n", "model/gltf-binary")
 
-    assert caplog.records == []
+    assert exc.value.detail == "El contenido del archivo no corresponde a su tipo (model/gltf-binary)."
 
 
 def test_a_registered_family_accepts_its_sibling_types(monkeypatch: pytest.MonkeyPatch):
