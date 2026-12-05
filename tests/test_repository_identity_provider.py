@@ -713,3 +713,211 @@ async def test_a_new_reset_code_replaces_the_previous_one_and_deleting_the_user_
 
     assert len(pending) == 1 and len(mail.sent) == 2
     assert await repos["reset_codes"].list_by_fields({"username": USERNAME}, limit=None) == []
+
+
+async def _closed(provider: RepositoryIdentityProvider, access_token: str) -> HTTPException:
+    with pytest.raises(HTTPException) as error:
+        await provider.verify_access_token(access_token=access_token)
+    return error.value
+
+
+@pytest.mark.asyncio
+async def test_an_open_session_accepts_its_access_token_also_after_a_refresh(clock):
+    provider = _provider(clock)
+    await _enabled_user(provider, roles=("owner",))
+    login = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    rotated = await provider.refresh_tokens(refresh_token=login.refresh_token)
+
+    first = await provider.verify_access_token(access_token=login.access_token)
+    second = await provider.verify_access_token(access_token=rotated.access_token)
+
+    assert first["sub"] == second["sub"] == USERNAME and first["roles"] == ["owner"]
+    assert first["sid"] == second["sid"]
+
+
+@pytest.mark.asyncio
+async def test_logout_refuses_the_access_tokens_of_that_session_at_once(clock):
+    provider = _provider(clock)
+    await _enabled_user(provider)
+    first = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    second = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    third = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    for login in (first, second, third):
+        await provider.verify_access_token(access_token=login.access_token)
+
+    await provider.logout(refresh_token=first.refresh_token)
+    await provider.logout(access_token=second.access_token)
+
+    for login in (first, second):
+        error = await _closed(provider, login.access_token)
+        assert error.status_code == 401
+        assert error.detail == {"code": "INVALID_TOKEN", "message": "La sesión ya se cerró."}
+    assert (await provider.verify_access_token(access_token=third.access_token))["sub"] == USERNAME
+
+
+@pytest.mark.asyncio
+async def test_password_change_admin_reset_and_reset_by_mail_close_every_open_access_token(clock):
+    mail = MemoryMailSender()
+    provider = _provider(clock, mail_sender=mail)
+    username = await _enabled_user(provider)
+    phone = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    laptop = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+
+    await provider.change_password(access_token=laptop.access_token, current_password=PASSWORD, new_password=NEW_PASSWORD)
+    for login in (phone, laptop):
+        assert (await _closed(provider, login.access_token)).status_code == 401
+    after_change = await provider.authenticate_user(email=EMAIL, password=NEW_PASSWORD)
+
+    reset = await provider.reset_user_password(username=username)
+    assert (await _closed(provider, after_change.access_token)).status_code == 401
+    after_reset = await provider.authenticate_user(email=EMAIL, password=reset.temporary_password)
+
+    await provider.request_password_reset_code(login=EMAIL)
+    code = mail.sent[-1].text.split(": ", 1)[1].split("\n", 1)[0]
+    await provider.confirm_password_reset(username=EMAIL, confirmation_code=code, new_password=PASSWORD)
+    assert (await _closed(provider, after_reset.access_token)).status_code == 401
+    assert await provider.verify_access_token(
+        access_token=(await provider.authenticate_user(email=EMAIL, password=PASSWORD)).access_token
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_closed_session_cannot_change_the_password(clock):
+    provider = _provider(clock)
+    await _enabled_user(provider)
+    login = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    await provider.logout(refresh_token=login.refresh_token)
+
+    with pytest.raises(HTTPException) as error:
+        await provider.change_password(access_token=login.access_token, current_password=PASSWORD, new_password=NEW_PASSWORD)
+
+    assert error.value.status_code == 401
+    assert (await provider.authenticate_user(email=EMAIL, password=PASSWORD)).access_token
+
+
+@pytest.mark.asyncio
+async def test_disabling_deleting_or_reusing_a_refresh_token_closes_the_access_tokens(clock):
+    provider = _provider(clock)
+    username = await _enabled_user(provider)
+    reused = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    await provider.refresh_tokens(refresh_token=reused.refresh_token)
+    with pytest.raises(HTTPException):
+        await provider.refresh_tokens(refresh_token=reused.refresh_token)
+    assert (await _closed(provider, reused.access_token)).status_code == 401
+
+    disabled = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    await provider.verify_access_token(access_token=disabled.access_token)
+    await provider.set_user_enabled(username=username, enabled=False)
+    assert (await _closed(provider, disabled.access_token)).status_code == 401
+
+    await provider.set_user_enabled(username=username, enabled=True)
+    deleted = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    await provider.verify_access_token(access_token=deleted.access_token)
+    await provider.delete_user(username=username)
+    assert (await _closed(provider, deleted.access_token)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_expired_forged_and_sessionless_access_tokens_are_refused(clock):
+    provider = _provider(clock)
+    await _enabled_user(provider)
+    login = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    claims = _claims(login.access_token)
+    sessionless = jwt.encode({key: value for key, value in claims.items() if key != "sid"}, SECRET, algorithm="HS256")
+    stranger = jwt.encode({**claims, "sid": uuid4().hex}, SECRET, algorithm="HS256")
+    forged = jwt.encode(claims, "another-secret-that-is-long-enough-32", algorithm="HS256")
+
+    for token in (sessionless, stranger, forged, login.id_token, login.refresh_token):
+        assert (await _closed(provider, token)).status_code == 401
+    clock.advance(901)
+    assert (await _closed(provider, login.access_token)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_a_session_closed_elsewhere_is_refused_once_the_short_cache_runs_out(clock):
+    repos = _repos()
+    here = _provider(clock, repos, session_cache_seconds=30)
+    elsewhere = _provider(clock, repos)
+    uncached = _provider(clock, repos, session_cache_seconds=0)
+    await _enabled_user(here)
+    login = await here.authenticate_user(email=EMAIL, password=PASSWORD)
+    await here.verify_access_token(access_token=login.access_token)
+    await uncached.verify_access_token(access_token=login.access_token)
+
+    await elsewhere.logout(refresh_token=login.refresh_token)
+
+    assert (await _closed(uncached, login.access_token)).status_code == 401
+    assert (await here.verify_access_token(access_token=login.access_token))["sub"] == USERNAME
+    clock.advance(31)
+    assert (await _closed(here, login.access_token)).status_code == 401
+
+
+def test_the_session_cache_cannot_be_negative(clock):
+    with pytest.raises(ValueError):
+        _provider(clock, session_cache_seconds=-1)
+
+
+@pytest.mark.asyncio
+async def test_the_session_cache_stays_small(clock, monkeypatch):
+    import persistence_kit.security.providers.repository_identity_provider as module
+
+    monkeypatch.setattr(module, "MAX_CACHED_SESSIONS", 2)
+    provider = _provider(clock, session_cache_seconds=10)
+    await _enabled_user(provider)
+    logins = [await provider.authenticate_user(email=EMAIL, password=PASSWORD) for _ in range(4)]
+
+    await provider.verify_access_token(access_token=logins[0].access_token)
+    clock.advance(11)
+    await provider.verify_access_token(access_token=logins[1].access_token)
+    await provider.verify_access_token(access_token=logins[2].access_token)
+    first_round = dict(provider._open_sessions)
+    await provider.verify_access_token(access_token=logins[3].access_token)
+
+    assert len(first_round) == 2 and _claims(logins[0].access_token)["sid"] not in first_round
+    assert list(provider._open_sessions) == [_claims(logins[3].access_token)["sid"]]
+
+
+@pytest.mark.asyncio
+async def test_settings_build_a_session_verifier_that_sees_logout_on_sqlite(sqlite_backend):
+    from persistence_kit.security import get_session_verifier
+    from persistence_kit.security.factory import get_identity_provider
+    from persistence_kit.security.token_verifiers import RepositorySessionVerifier
+    from persistence_kit.settings import AuthProvider, PersistenceKitSettings
+
+    _clear_factories()
+    settings = PersistenceKitSettings(
+        auth_provider=AuthProvider.REPOSITORY,
+        identity_jwt_secret=SECRET,
+        identity_jwt_issuer=ISSUER,
+        identity_session_cache_seconds=60,
+    )
+    provider = get_identity_provider(settings)
+    await provider.sign_up_user(email=EMAIL, password=PASSWORD)
+    await provider.set_user_enabled(username=USERNAME, enabled=True)
+    login = await provider.authenticate_user(email=EMAIL, password=PASSWORD)
+    verifier = get_session_verifier(settings)
+
+    assert isinstance(verifier, RepositorySessionVerifier)
+    assert (await verifier.verify(login.access_token))["sub"] == USERNAME
+    await provider.logout(refresh_token=login.refresh_token)
+    with pytest.raises(HTTPException) as closed:
+        await get_session_verifier(settings).verify(login.access_token)
+    assert closed.value.status_code == 401
+    _clear_factories()
+
+
+@pytest.mark.asyncio
+async def test_other_providers_get_a_stateless_session_verifier():
+    from persistence_kit.security import StatelessSessionVerifier, get_session_verifier
+    from persistence_kit.security.factory import get_identity_provider
+    from persistence_kit.settings import AuthProvider, PersistenceKitSettings
+
+    settings = PersistenceKitSettings(auth_provider=AuthProvider.MEMORY, memory_seed_role_codes=("admin",))
+    provider = get_identity_provider(settings)
+    login = await provider.authenticate_user(email="admin.seed@example.com", password=settings.memory_seed_user_password)
+    verifier = get_session_verifier(settings)
+
+    assert isinstance(verifier, StatelessSessionVerifier)
+    assert (await verifier.verify(login.access_token))["email"] == "admin.seed@example.com"
+    with pytest.raises(HTTPException):
+        await verifier.verify("not-a-token")

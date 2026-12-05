@@ -37,7 +37,9 @@ ALGORITHM = "HS256"
 MIN_SECRET_LENGTH = 32
 MAX_PASSWORD_LENGTH = 512
 MAX_RESET_ATTEMPTS = 5
+MAX_CACHED_SESSIONS = 4096
 PAGE = 200
+SESSION_CLOSED = "La sesión ya se cerró."
 RESET_MESSAGE = "Si el usuario existe, se envió el código de recuperación al correo."
 RESET_SUBJECT = "Código para restablecer la contraseña"
 DECODE_OPTIONS = {"verify_aud": False, "verify_exp": False, "verify_iat": False, "require": ["exp", "iat", "sub"]}
@@ -111,10 +113,13 @@ class RepositoryIdentityProvider(IdentityProvider):
         mail_sender: MailSender | None = None,
         reset_mail_subject: str = RESET_SUBJECT,
         password_cost: ScryptCost = DEFAULT_SCRYPT_COST,
+        session_cache_seconds: float = 5.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if len(jwt_secret) < MIN_SECRET_LENGTH:
             raise ValueError(f"The signing secret needs at least {MIN_SECRET_LENGTH} characters.")
+        if session_cache_seconds < 0:
+            raise ValueError("The session cache cannot last a negative time.")
         self._users = users
         self._refresh_tokens = refresh_tokens
         self._reset_codes = reset_codes
@@ -129,6 +134,8 @@ class RepositoryIdentityProvider(IdentityProvider):
         self._mail_sender = mail_sender
         self._reset_subject = reset_mail_subject
         self._cost = password_cost
+        self._session_cache = session_cache_seconds
+        self._open_sessions: dict[str, float] = {}
         self._clock = clock
         self._decoy_hash: str | None = None
 
@@ -241,9 +248,42 @@ class RepositoryIdentityProvider(IdentityProvider):
     async def _tokens_of(self, criteria: dict[str, Any]) -> list[IdentityRefreshToken]:
         return list(await self._refresh_tokens.list_by_fields(criteria, limit=None))
 
+    def _forget_session(self, session_id: str) -> None:
+        self._open_sessions.pop(session_id, None)
+
+    def _remember_session(self, session_id: str, now: float) -> None:
+        if self._session_cache <= 0:
+            return
+        if len(self._open_sessions) >= MAX_CACHED_SESSIONS:
+            self._open_sessions = {key: until for key, until in self._open_sessions.items() if until > now}
+        if len(self._open_sessions) >= MAX_CACHED_SESSIONS:
+            self._open_sessions.clear()
+        self._open_sessions[session_id] = now + self._session_cache
+
+    async def _session_open(self, payload: dict[str, Any]) -> bool:
+        session_id = str(payload.get("sid") or "")
+        if not session_id:
+            return False
+        now = self._clock()
+        if self._open_sessions.get(session_id, 0.0) > now:
+            return True
+        rows = await self._tokens_of({"family_id": session_id, "username": str(payload["sub"])})
+        if not any(row.revoked_at is None and row.expires_at > now for row in rows):
+            self._forget_session(session_id)
+            return False
+        self._remember_session(session_id, now)
+        return True
+
+    async def verify_access_token(self, *, access_token: str) -> dict[str, Any]:
+        payload = self._decode(access_token, ACCESS)
+        if not await self._session_open(payload):
+            raise _invalid_token(SESSION_CLOSED)
+        return payload
+
     async def _revoke(self, rows: list[IdentityRefreshToken]) -> None:
         now = self._clock()
         for row in rows:
+            self._forget_session(row.family_id)
             if row.revoked_at is None:
                 row.revoked_at = now
                 await self._refresh_tokens.update(row)
@@ -421,6 +461,7 @@ class RepositoryIdentityProvider(IdentityProvider):
     async def delete_user(self, *, username: str) -> None:
         user = await self._require_user(username)
         for row in await self._tokens_of({"username": user.username}):
+            self._forget_session(row.family_id)
             await self._refresh_tokens.delete(row.id)
         for code in await self._codes_of(user.username):
             await self._reset_codes.delete(code.id)
@@ -443,7 +484,7 @@ class RepositoryIdentityProvider(IdentityProvider):
         current_password: str,
         new_password: str,
     ) -> PasswordChangeResult:
-        payload = self._decode(access_token, ACCESS)
+        payload = await self.verify_access_token(access_token=access_token)
         user = await self._user(str(payload["sub"]))
         if user is None:
             raise _invalid_token()

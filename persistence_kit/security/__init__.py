@@ -4,12 +4,14 @@ from persistence_kit.security.factory import (
     MEMORY_JWT_SECRET,
     MEMORY_JWT_TTL_SECONDS,
     get_identity_provider,
+    get_session_verifier,
     get_token_verifier,
     get_key_provider,
 )
 from persistence_kit.security.ports import (
     IdentityProvider,
     KeyProvider,
+    SessionVerifier,
     TokenVerifier,
     public_key_der_b64,
 )
@@ -58,6 +60,14 @@ _LAZY = {
         "persistence_kit.security.token_verifiers.memory_jwt_verifier",
         "MemoryJwtVerifier",
     ),
+    "RepositorySessionVerifier": (
+        "persistence_kit.security.token_verifiers.session_verifiers",
+        "RepositorySessionVerifier",
+    ),
+    "StatelessSessionVerifier": (
+        "persistence_kit.security.token_verifiers.session_verifiers",
+        "StatelessSessionVerifier",
+    ),
     "LocalKeyProvider": (
         "persistence_kit.security.providers.encryption_provider",
         "LocalKeyProvider",
@@ -76,6 +86,7 @@ __all__ = [
     "AuthenticatedUser",
     "IdentityProvider",
     "KeyProvider",
+    "SessionVerifier",
     "TokenVerifier",
     "CognitoIdentityProvider",
     "MemorySecurityProvider",
@@ -89,6 +100,8 @@ __all__ = [
     "verify_password",
     "CognitoJwtVerifier",
     "MemoryJwtVerifier",
+    "RepositorySessionVerifier",
+    "StatelessSessionVerifier",
     "LocalKeyProvider",
     "KmsKeyProvider",
     "MemoryKeyProvider",
@@ -96,6 +109,7 @@ __all__ = [
     "MEMORY_JWT_ISSUER",
     "MEMORY_JWT_TTL_SECONDS",
     "get_identity_provider",
+    "get_session_verifier",
     "get_token_verifier",
     "get_key_provider",
     "public_key_der_b64",

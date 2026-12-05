@@ -74,6 +74,7 @@ _OPTIONAL_EXPORTS = {
     "build_login_lockout": ("persistence_kit.api.login_lockout", "build_login_lockout", "api"),
     "IdentityProvider": ("persistence_kit.security.ports", "IdentityProvider", "security"),
     "TokenVerifier": ("persistence_kit.security.ports", "TokenVerifier", "security"),
+    "SessionVerifier": ("persistence_kit.security.ports", "SessionVerifier", "security"),
     "CognitoIdentityProvider": (
         "persistence_kit.security.providers",
         "CognitoIdentityProvider",
@@ -107,6 +108,11 @@ _OPTIONAL_EXPORTS = {
     "get_token_verifier": (
         "persistence_kit.security.factory",
         "get_token_verifier",
+        "security",
+    ),
+    "get_session_verifier": (
+        "persistence_kit.security.factory",
+        "get_session_verifier",
         "security",
     ),
     "KeyProvider": ("persistence_kit.security.ports", "KeyProvider", "security"),

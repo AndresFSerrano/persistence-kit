@@ -3,7 +3,7 @@ from functools import lru_cache
 
 from fastapi import HTTPException, status
 
-from persistence_kit.security.ports import IdentityProvider, TokenVerifier
+from persistence_kit.security.ports import IdentityProvider, SessionVerifier, TokenVerifier
 from persistence_kit.settings import (
     DEFAULT_MEMORY_JWT_ISSUER,
     DEFAULT_MEMORY_JWT_SECRET,
@@ -119,6 +119,7 @@ def _repository_identity_provider(
     reset_code_ttl_seconds: int,
     password_min_length: int,
     mail_reset_enabled: bool,
+    session_cache_seconds: float = 5.0,
 ) -> IdentityProvider:
     from persistence_kit.repository_factory import get_repo
     from persistence_kit.security.identity_records import (
@@ -148,6 +149,7 @@ def _repository_identity_provider(
         reset_code_ttl_seconds=reset_code_ttl_seconds,
         password_min_length=password_min_length,
         mail_sender=mail_sender,
+        session_cache_seconds=session_cache_seconds,
     )
 
 
@@ -173,6 +175,7 @@ def get_identity_provider(settings: PersistenceKitSettings) -> IdentityProvider:
             settings.identity_reset_code_ttl_seconds,
             settings.identity_password_min_length,
             settings.identity_mail_reset_enabled,
+            settings.identity_session_cache_seconds,
         )
     return _identity_provider_cached(
         settings.auth_provider.value,
@@ -241,6 +244,18 @@ def get_token_verifier(settings: PersistenceKitSettings) -> TokenVerifier:
         settings.memory_jwt_secret,
         settings.memory_jwt_issuer,
     )
+
+
+def get_session_verifier(settings: PersistenceKitSettings) -> SessionVerifier:
+    from persistence_kit.security.token_verifiers.session_verifiers import (
+        RepositorySessionVerifier,
+        StatelessSessionVerifier,
+    )
+
+    if settings.auth_provider == AuthProvider.REPOSITORY:
+        return RepositorySessionVerifier(provider=get_identity_provider(settings))
+    return StatelessSessionVerifier(verifier=get_token_verifier(settings))
+
 
 @lru_cache
 def _key_provider_cached(

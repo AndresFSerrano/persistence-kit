@@ -409,7 +409,9 @@ tests and local work, a Cognito pair for real deployments, and a provider that
 keeps email and password users in your own database. Registration,
 login, and password-reset results come back as dataclasses, not raw dicts.
 `get_identity_provider(settings)` and `get_token_verifier(settings)` build the
-right pair from your settings.
+right pair from your settings. A third protocol, `SessionVerifier`, is the async
+check to put in front of every request: `get_session_verifier(settings)` gives one
+that also refuses tokens of a closed session when the provider keeps sessions.
 
 Your roles, authorization policies and route permission matrices stay in your
 application. The kit only answers "who is this".
@@ -423,13 +425,13 @@ database through the kit's repositories (memory, SQLite, Postgres or Mongo), so 
 survive a restart, and moving to Cognito later is a settings change.
 
 ```python
-from persistence_kit.security import get_identity_provider, get_token_verifier
+from persistence_kit.security import get_identity_provider, get_session_verifier
 
 identity = get_identity_provider(settings)
 await identity.sign_up_user(email="ana@example.org", password="a-long-password")
 await identity.set_user_enabled(username="ana@example.org", enabled=True)
 tokens = await identity.authenticate_user(email="ana@example.org", password="a-long-password")
-claims = get_token_verifier(settings).verify(tokens.access_token)
+claims = await get_session_verifier(settings).verify(tokens.access_token)
 ```
 
 With `AUTH_PROVIDER=repository` the factories build it on the repositories
@@ -445,9 +447,16 @@ looked up by user and by session.
   access token is short (`IDENTITY_ACCESS_TTL_SECONDS`, 15 minutes) and is the only
   one the verifier accepts. Every refresh rotates the refresh token and stores it;
   presenting one that was already rotated closes that whole session
-  (`REFRESH_TOKEN_REUSED`), and logout closes only its own session. Access tokens are
-  not checked against the store, so a disabled user keeps a valid access token until
-  it expires.
+  (`REFRESH_TOKEN_REUSED`), and logout closes only its own session.
+- **Closed sessions:** `verify_access_token(access_token=...)`, which the session
+  verifier calls, also checks that the token's session is still open. After a logout,
+  a reused refresh token, a password change or reset, or a disabled or deleted user,
+  the access tokens of those sessions answer 401 (`La sesión ya se cerró.`) at once
+  instead of living out their 15 minutes; `change_password` refuses them too. An open
+  session is remembered for `IDENTITY_SESSION_CACHE_SECONDS` (5) to spare one lookup
+  per request. A closing done by the same process forgets it at once; one done by
+  another replica is seen when that time runs out. `0` looks it up every time. The
+  plain `get_token_verifier` stays stateless, for code that cannot await.
 - **Lockout:** after `IDENTITY_LOCKOUT_ATTEMPTS` wrong passwords in a row (5) the
   account answers 429 `ACCOUNT_LOCKED`, with `Retry-After`, for
   `IDENTITY_LOCKOUT_SECONDS` (900), even with the right password. A good login
@@ -821,7 +830,7 @@ class Settings(PersistenceKitSettings):
     memory_seed_role_codes: tuple[str, ...] = ("admin", "operator")
 ```
 
-The factories read that object: `get_identity_provider`, `get_token_verifier`,
+The factories read that object: `get_identity_provider`, `get_token_verifier`, `get_session_verifier`,
 `get_export_storage`, `get_cache`, `get_mail_sender`.
 
 With `STAGE=production` the settings refuse to load, with a `ValueError` that
@@ -848,6 +857,7 @@ encrypted envelopes on its own, and every deploy would reset them. `dev` and
 | `IDENTITY_LOCKOUT_ATTEMPTS`, `IDENTITY_LOCKOUT_SECONDS` | Wrong passwords in a row before the account locks (`5`, `0` turns it off) and how long it stays locked (`900`) |
 | `IDENTITY_PASSWORD_MIN_LENGTH` | Shortest password accepted, `10` by default |
 | `IDENTITY_MAIL_RESET_ENABLED`, `IDENTITY_RESET_CODE_TTL_SECONDS` | Mail the reset code through `MAIL_BACKEND` (`false` by default) and how long it lasts (`900`) |
+| `IDENTITY_SESSION_CACHE_SECONDS` | How long the session verifier trusts that a session is still open before looking again (`5`); `0` looks every time |
 | `TRUSTED_PROXY_HOPS` | Proxies in front of the app that append to `X-Forwarded-For`. The auth rate limit counts the address the outermost one saw, so a forged header does not open a new bucket. `1` by default (one load balancer), `2` behind CloudFront and an ALB, `0` with no proxy |
 | `MONGO_DSN`, `MONGO_DB` | Mongo connection |
 | `POSTGRES_DSN` | Full DSN, if you prefer it to the pieces below |
@@ -987,7 +997,7 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **1224 tests passing** (version 3.30.0). Async tests use
+Current baseline: **1235 tests passing** (version 3.31.0). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is

@@ -73,6 +73,7 @@ class PersistenceKitSettings(RepoSettings):
     identity_reset_code_ttl_seconds: int = Field(default=900, gt=0)
     identity_password_min_length: int = Field(default=10, ge=1)
     identity_mail_reset_enabled: bool = False
+    identity_session_cache_seconds: float = Field(default=5.0, ge=0)
 
     # Export Storage
     export_storage_provider: ExportStorageProvider = ExportStorageProvider.LOCAL
