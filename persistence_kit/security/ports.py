@@ -139,6 +139,10 @@ class TokenVerifier(Protocol):
     def verify(self, token: str) -> dict[str, Any]: ...
 
 
+class SessionVerifier(Protocol):
+    async def verify(self, token: str) -> dict[str, Any]: ...
+
+
 class KeyProvider(Protocol):
 
     async def unwrap_key(self, wrapped: bytes) -> bytes: ...

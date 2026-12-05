@@ -1,4 +1,4 @@
-__all__ = ["CognitoJwtVerifier", "MemoryJwtVerifier"]
+__all__ = ["CognitoJwtVerifier", "MemoryJwtVerifier", "RepositorySessionVerifier", "StatelessSessionVerifier"]
 
 _VERIFIERS = {
     "CognitoJwtVerifier": (
@@ -8,6 +8,14 @@ _VERIFIERS = {
     "MemoryJwtVerifier": (
         "persistence_kit.security.token_verifiers.memory_jwt_verifier",
         "MemoryJwtVerifier",
+    ),
+    "RepositorySessionVerifier": (
+        "persistence_kit.security.token_verifiers.session_verifiers",
+        "RepositorySessionVerifier",
+    ),
+    "StatelessSessionVerifier": (
+        "persistence_kit.security.token_verifiers.session_verifiers",
+        "StatelessSessionVerifier",
     ),
 }
 
