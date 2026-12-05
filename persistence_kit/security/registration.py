@@ -61,6 +61,12 @@ class PasswordResetConfirmResult:
 class PasswordResetResult:
     username: str
     message: str
+    temporary_password: str | None = None
+
+
+@dataclass(frozen=True)
+class PasswordChangeResult:
+    message: str
 
 
 @dataclass(frozen=True)

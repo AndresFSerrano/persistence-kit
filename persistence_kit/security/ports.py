@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 from persistence_kit.security.registration import (
     LoginResult,
     LogoutResult,
+    PasswordChangeResult,
     PasswordResetCodeRequestResult,
     PasswordResetConfirmResult,
     PasswordResetResult,
@@ -80,6 +81,14 @@ class IdentityProvider(Protocol):
         refresh_token: str,
         login: str | None = None,
     ) -> RefreshTokensResult: ...
+
+    async def change_password(
+        self,
+        *,
+        access_token: str,
+        current_password: str,
+        new_password: str,
+    ) -> PasswordChangeResult: ...
 
     async def logout(
         self,

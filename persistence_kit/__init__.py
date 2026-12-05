@@ -84,6 +84,11 @@ _OPTIONAL_EXPORTS = {
         "MemorySecurityProvider",
         "testing",
     ),
+    "RepositoryIdentityProvider": (
+        "persistence_kit.security.providers",
+        "RepositoryIdentityProvider",
+        "security",
+    ),
     "CognitoJwtVerifier": (
         "persistence_kit.security.token_verifiers",
         "CognitoJwtVerifier",
