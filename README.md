@@ -103,6 +103,38 @@ included. What differs:
   a single row: SQLite locks the whole file while it writes.
 - Idempotency keys (`transaction(idempotency_key=...)`) are not available.
 
+## Listing in pages
+
+`list` and `list_by_fields` take `offset`, `limit`, `sort_by` and `sort_desc`.
+Rows that share the same `sort_by` value come back ordered by primary key, so
+walking the pages never repeats a row and never skips one:
+
+```python
+page = await orders.list_by_fields(
+    {"status": "open"},
+    sort_by="created_at",
+    sort_desc=True,
+    offset=40,
+    limit=20,
+)                                   # ORDER BY created_at DESC, id DESC
+```
+
+- The primary key follows `sort_desc`, so the descending list is the ascending
+  one reversed and a single index serves both. On a large table declare it:
+  `"indexes": {"by_created": ["created_at", "id"]}`. Mongo sorts in memory
+  without it, even when `created_at` alone is indexed.
+- Without `sort_by`, Postgres and SQLite order by primary key. Mongo does the
+  same as soon as `offset` or `limit` is used. Memory keeps insertion order.
+- `get_repo_view(...)` breaks ties the same way when it sorts by a field of a
+  relation, such as `sort_by="room.block_number"`.
+- DynamoDB sorts after scanning the whole table, so `list`, and `list_by_fields`
+  with `sort_by` or with `limit=None`, follow the same order. `list_by_fields`
+  with a `limit` and no `sort_by` stops scanning once it has enough rows and
+  returns them in DynamoDB's scan order, which DynamoDB does not promise to
+  repeat: pass `sort_by="id"` there when the pages must not overlap.
+- The order is fixed, the data is not: a row added or deleted between two
+  requests still shifts the rows after it, as with any `offset`.
+
 ## Transactions
 
 Each repository call commits on its own. When several writes have to succeed or
@@ -997,14 +1029,16 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **1235 tests passing** (version 3.31.0). Async tests use
+Current baseline: **1294 tests passing** (version 3.31.1). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is
 skipped unless `PERSISTENCE_KIT_TEST_MONGO_DSN` points at one, for example a
 throwaway `docker run -d --rm -p 127.0.0.1:27047:27017 mongo:7` with
 `PERSISTENCE_KIT_TEST_MONGO_DSN=mongodb://127.0.0.1:27047`. Each test uses its
-own database and drops it.
+own database and drops it. The same variable turns on the four page-order tests
+of `tests/repository/mongo_repo/test_mongo_repo_ordering.py` that walk a real
+collection; the rest of that file runs against a fake.
 
 `tests/test_capabilities.py` guards the lazy-import promise: it fails if merely
 importing `persistence_kit` drags in fastapi, pyjwt, boto3 or jinja2.

@@ -49,6 +49,58 @@ Implementations:
 - `MemoryRepository` in `persistence_kit/repository/memory_repo/`
 - `MongoRepository` in `persistence_kit/repository/mongo_repo/`
 - `SqlAlchemyRepository` in `persistence_kit/repository/sqlalchemy_repo/`
+- `DynamoRepository` in `persistence_kit/repository/dynamodb_repo/`
+
+### Ordering And Pagination
+
+`list` and `list_by_fields` return rows in a total order, so two pages of the
+same listing never share a row and never leave one out. The one case without
+that guarantee, on DynamoDB, is described below.
+
+With `sort_by`:
+
+- the rows are ordered by that field and then by the primary key
+- both keys follow `sort_desc`: `sort_by="created_at", sort_desc=True` is
+  `ORDER BY created_at DESC, id DESC`, the exact reverse of the ascending list
+- sorting by the primary key itself adds no second key
+
+Without `sort_by`:
+
+- `SqlAlchemyRepository` (Postgres and SQLite) orders by primary key, in the
+  `sort_desc` direction
+- `MongoRepository` orders by `_id`, in the `sort_desc` direction, whenever
+  `offset` or `limit` is used, which is always the case for `list`.
+  `list_by_fields(criteria, limit=None)` without `offset` is not sorted
+- `MemoryRepository` keeps insertion order and ignores `sort_desc`
+- `DynamoRepository` orders by `id`, in the `sort_desc` direction, in `list` and
+  in `list_by_fields(criteria, limit=None)`
+
+How each backend applies it:
+
+- `SqlAlchemyRepository` adds the primary key column to `ORDER BY`
+- `MongoRepository` sends `[(field, direction), ("_id", direction)]` as the sort
+- `MemoryRepository` and `DynamoRepository` sort in Python
+  (`persistence_kit/repository/ordering.py`). In memory, primary keys that
+  cannot be compared with `<` leave tied rows in insertion order
+- `PopulatingRepository` does the same in Python when it sorts by a field of a
+  relation or filters by one
+
+What is not guaranteed:
+
+- `DynamoRepository.list_by_fields` with a `limit` and no `sort_by` stops
+  scanning as soon as `offset + limit` rows match and returns them in the
+  table's scan order. DynamoDB does not document that order as stable between
+  scans, so two pages may overlap there. With `sort_by` (for example
+  `sort_by="id"`) the whole table is scanned and the order above applies
+- the order is deterministic for a given set of rows. A row inserted or deleted
+  between two page requests still shifts the rows after it
+
+Indexes:
+
+- one index on `(sort field, id)` serves both directions:
+  `"indexes": {"by_created": ["created_at", "id"]}`
+- Postgres and SQLite work without it; Mongo then sorts in memory, also when the
+  sort field alone has an index
 
 ### Transactions
 
@@ -102,7 +154,7 @@ File: `persistence_kit/repository_factory/view/populating_repository.py`
 
 - resolves relations through `entity_registry`
 - supports nested includes like `"room.academic_unit"`
-- supports nested sorting like `sort_by="room.block_number"`
+- supports nested sorting like `sort_by="room.block_number"`, with ties broken by primary key
 - supports reverse relations through `target_field`
 - supports join-like relations through `through`
 - delegates `count`, `count_by_fields` and `distinct_values` to the inner repository

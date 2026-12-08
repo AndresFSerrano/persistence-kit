@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import partial
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,6 +15,7 @@ from persistence_kit.repository_factory.factory.repository_factory import (
     _init_registry,
     _repo_cached,
     get_repo,
+    get_repo_view,
 )
 from persistence_kit.repository_factory.registry.entity_registry import ENTITY_CONFIG
 
@@ -40,7 +42,20 @@ class SqliteLegacy:
     email: str
 
 
+@dataclass
+class SqliteTicket:
+    id: UUID
+    queue: str
+    priority: int
+    team_id: UUID
+
+
 ENTITIES = {
+    "sqlite_ticket": {
+        "entity": SqliteTicket,
+        "collection": "kit_tickets",
+        "relations": {"team": {"local_field": "team_id", "target": "sqlite_team"}},
+    },
     "sqlite_team": {
         "entity": SqliteTeam,
         "collection": "kit_teams",
@@ -175,3 +190,109 @@ async def test_transaction_rolls_back_and_locks_rows_without_failing(sqlite_db):
 
     assert (await teams.get(team.id)).name == "Owls"
     assert await teams.count() == 1
+
+
+def _numbered_id(number: int) -> UUID:
+    return UUID(f"aaaaaaaa-0000-0000-0000-{number:012d}")
+
+
+HERONS = SqliteTeam(id=_numbered_id(101), name="Herons")
+OWLS = SqliteTeam(id=_numbered_id(102), name="Owls")
+TIED_TICKETS = [
+    SqliteTicket(id=_numbered_id(2), queue="support", priority=1, team_id=HERONS.id),
+    SqliteTicket(id=_numbered_id(5), queue="support", priority=1, team_id=HERONS.id),
+    SqliteTicket(id=_numbered_id(4), queue="support", priority=2, team_id=OWLS.id),
+    SqliteTicket(id=_numbered_id(1), queue="support", priority=1, team_id=HERONS.id),
+    SqliteTicket(id=_numbered_id(3), queue="support", priority=2, team_id=OWLS.id),
+]
+TIED_TICKET_NUMBERS = [1, 2, 5, 3, 4]
+
+
+async def _add_tied_tickets() -> None:
+    teams = get_repo("sqlite_team")
+    tickets = get_repo("sqlite_ticket")
+    for team in (HERONS, OWLS):
+        await teams.add(team)
+    for ticket in TIED_TICKETS:
+        await tickets.add(ticket)
+
+
+def _ticket_number(row) -> int:
+    ticket_id = row["id"] if isinstance(row, dict) else row.id
+    return int(str(ticket_id)[-12:])
+
+
+async def _walk_pages(fetch_page, page_size: int = 2) -> list[int]:
+    numbers: list[int] = []
+    offset = 0
+    while True:
+        page = await fetch_page(offset=offset, limit=page_size)
+        numbers.extend(_ticket_number(row) for row in page)
+        if len(page) < page_size:
+            return numbers
+        offset += page_size
+
+
+async def _assert_one_order_across_pages(fetch_page, sort_desc: bool) -> None:
+    first_walk = await _walk_pages(fetch_page)
+    second_walk = await _walk_pages(fetch_page)
+
+    assert first_walk == (TIED_TICKET_NUMBERS[::-1] if sort_desc else TIED_TICKET_NUMBERS)
+    assert second_walk == first_walk
+    assert sorted(first_walk) == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_list_pages_over_tied_rows_follow_the_sort_and_then_the_id(sqlite_db, sort_desc):
+    await _add_tied_tickets()
+    tickets = get_repo("sqlite_ticket")
+
+    await _assert_one_order_across_pages(partial(tickets.list, sort_by="priority", sort_desc=sort_desc), sort_desc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_list_by_fields_pages_over_tied_rows_follow_the_sort_and_then_the_id(sqlite_db, sort_desc):
+    await _add_tied_tickets()
+    tickets = get_repo("sqlite_ticket")
+    fetch_page = partial(
+        tickets.list_by_fields,
+        {"queue": {"icontains": "supp"}},
+        sort_by="priority",
+        sort_desc=sort_desc,
+    )
+
+    await _assert_one_order_across_pages(fetch_page, sort_desc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_view_pages_sorted_by_a_relation_field_break_ties_by_id(sqlite_db, sort_desc):
+    await _add_tied_tickets()
+    tickets = get_repo_view("sqlite_ticket")
+    listed = partial(tickets.list_with, include=["team"], sort_by="team.name", sort_desc=sort_desc)
+    filtered = partial(
+        tickets.list_by_fields,
+        {"team.name": {"in": ["Herons", "Owls"]}},
+        include=["team"],
+        sort_by="priority",
+        sort_desc=sort_desc,
+    )
+
+    await _assert_one_order_across_pages(listed, sort_desc)
+    await _assert_one_order_across_pages(filtered, sort_desc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_unsorted_pages_follow_the_id(sqlite_db, sort_desc):
+    await _add_tied_tickets()
+    tickets = get_repo("sqlite_ticket")
+
+    listed = await _walk_pages(partial(tickets.list, sort_desc=sort_desc))
+    filtered = await _walk_pages(partial(tickets.list_by_fields, {"queue": "support"}, sort_desc=sort_desc))
+
+    expected = [5, 4, 3, 2, 1] if sort_desc else [1, 2, 3, 4, 5]
+    assert listed == expected
+    assert filtered == expected

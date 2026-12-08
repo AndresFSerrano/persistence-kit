@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -264,3 +265,109 @@ async def test_count_by_fields_scans_every_page(mapper):
 
     assert table.scan_calls == len(PAGES)
     assert total == len(PAGES)
+
+
+class UnstableScanTable:
+    """Returns its items in a different order on every scan, as DynamoDB promises no scan order."""
+
+    def __init__(self, items: list[dict]):
+        self._items = items
+        self._scans = 0
+
+    def scan(self, **kwargs) -> dict:
+        self._scans += 1
+        turn = self._scans % len(self._items)
+        return {"Items": self._items[turn:] + self._items[:turn]}
+
+
+TIED_ITEMS = [
+    {"id": "2", "name": "queued", "value": 1},
+    {"id": "5", "name": "queued", "value": 1},
+    {"id": "4", "name": "queued", "value": 2},
+    {"id": "1", "name": "queued", "value": 1},
+    {"id": "3", "name": "queued", "value": 2},
+]
+TIED_IDS_BY_VALUE = ["1", "2", "5", "3", "4"]
+
+
+def _unstable_repo(mapper):
+    repo = DynamoRepository.__new__(DynamoRepository)
+    repo._mapper = mapper
+    repo._table = UnstableScanTable(TIED_ITEMS)
+    repo._dynamodb = MagicMock()
+    return repo
+
+
+async def _walk_pages(fetch_page, page_size: int = 2) -> list[str]:
+    ids: list[str] = []
+    offset = 0
+    while True:
+        page = await fetch_page(offset=offset, limit=page_size)
+        ids.extend(entity.id for entity in page)
+        if len(page) < page_size:
+            return ids
+        offset += page_size
+
+
+async def _assert_one_order_across_pages(fetch_page, expected: list[str]) -> None:
+    first_walk = await _walk_pages(fetch_page)
+    second_walk = await _walk_pages(fetch_page)
+
+    assert first_walk == expected
+    assert second_walk == first_walk
+    assert sorted(first_walk) == ["1", "2", "3", "4", "5"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_list_pages_over_tied_rows_follow_the_sort_and_then_the_id(mapper, sort_desc):
+    repo = _unstable_repo(mapper)
+
+    await _assert_one_order_across_pages(
+        partial(repo.list, sort_by="value", sort_desc=sort_desc),
+        TIED_IDS_BY_VALUE[::-1] if sort_desc else TIED_IDS_BY_VALUE,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_list_by_fields_pages_over_tied_rows_follow_the_sort_and_then_the_id(mapper, sort_desc):
+    repo = _unstable_repo(mapper)
+
+    await _assert_one_order_across_pages(
+        partial(repo.list_by_fields, {"name": "queued"}, sort_by="value", sort_desc=sort_desc),
+        TIED_IDS_BY_VALUE[::-1] if sort_desc else TIED_IDS_BY_VALUE,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_unsorted_list_pages_follow_the_id(mapper, sort_desc):
+    repo = _unstable_repo(mapper)
+
+    await _assert_one_order_across_pages(
+        partial(repo.list, sort_desc=sort_desc),
+        ["5", "4", "3", "2", "1"] if sort_desc else ["1", "2", "3", "4", "5"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_unsorted_list_by_fields_without_a_limit_follows_the_id(mapper, sort_desc):
+    repo = _unstable_repo(mapper)
+
+    first = await repo.list_by_fields({"name": "queued"}, offset=1, limit=None, sort_desc=sort_desc)
+    second = await repo.list_by_fields({"name": "queued"}, offset=1, limit=None, sort_desc=sort_desc)
+
+    assert [entity.id for entity in first] == (["4", "3", "2", "1"] if sort_desc else ["2", "3", "4", "5"])
+    assert second == first
+
+
+@pytest.mark.asyncio
+async def test_unsorted_list_by_fields_with_a_limit_keeps_the_scan_order(mapper):
+    repo, table = _paginated_repo(mapper, [[TIED_ITEMS[1], TIED_ITEMS[0]], [TIED_ITEMS[3]]])
+
+    results = await repo.list_by_fields({"name": "queued"}, offset=0, limit=2)
+
+    assert table.scan_calls == 1
+    assert [entity.id for entity in results] == ["5", "2"]

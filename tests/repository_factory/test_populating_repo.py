@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Dict, Hashable, Mapping, Optional, Sequence
 
 import pytest
@@ -308,3 +309,111 @@ async def test_count_by_fields_supports_nested_criteria(monkeypatch):
     total = await repo.count_by_fields({"child.name": {"icontains": "mat"}})
 
     assert total == 1
+
+
+class UnstableInnerRepo:
+    """Returns its rows in a different order on every read, as an unsorted store may."""
+
+    def __init__(self, entities: Sequence[Any]):
+        self._entities = list(entities)
+        self._reads = 0
+
+    def _turned(self) -> list[Any]:
+        self._reads += 1
+        turn = self._reads % len(self._entities)
+        return self._entities[turn:] + self._entities[:turn]
+
+    async def list(self, *, offset=0, limit=50, sort_by=None, sort_desc=False) -> Sequence[Any]:
+        return self._turned()
+
+    async def list_by_fields(self, criteria: Mapping[str, Any], *, offset=0, limit=50, sort_by=None, sort_desc=False):
+        return self._turned()
+
+
+TIED_PARENTS = [
+    Parent(id=20, child_id=1, child_ids=[]),
+    Parent(id=50, child_id=1, child_ids=[]),
+    Parent(id=40, child_id=2, child_ids=[]),
+    Parent(id=10, child_id=1, child_ids=[]),
+    Parent(id=30, child_id=2, child_ids=[]),
+]
+TIED_IDS_BY_CHILD = [10, 20, 50, 30, 40]
+CHILD_RELATION = {"relations": {"child": {"local_field": "child_id", "target": "child", "by": "id", "many": False}}}
+
+
+def _child_relation(key: str) -> dict:
+    return CHILD_RELATION
+
+
+def _tied_children(key: str) -> FakeChildRepo:
+    return FakeChildRepo(
+        by_id={1: Child(id=1, code="c1", name="Alpha"), 2: Child(id=2, code="c2", name="Bravo")},
+        by_code={},
+    )
+
+
+def _view_over_tied_parents(monkeypatch) -> PopulatingRepository:
+    import persistence_kit.repository_factory.view.populating_repository as pr
+
+    monkeypatch.setattr(pr, "get_entity_config", _child_relation)
+    return PopulatingRepository("parent", UnstableInnerRepo(TIED_PARENTS), _tied_children)
+
+
+async def _walk_pages(fetch_page, page_size: int = 2) -> list[int]:
+    ids: list[int] = []
+    offset = 0
+    while True:
+        page = await fetch_page(offset=offset, limit=page_size)
+        ids.extend(row["id"] for row in page)
+        if len(page) < page_size:
+            return ids
+        offset += page_size
+
+
+async def _assert_one_order_across_pages(fetch_page, sort_desc: bool) -> None:
+    first_walk = await _walk_pages(fetch_page)
+    second_walk = await _walk_pages(fetch_page)
+
+    assert first_walk == (TIED_IDS_BY_CHILD[::-1] if sort_desc else TIED_IDS_BY_CHILD)
+    assert second_walk == first_walk
+    assert sorted(first_walk) == [10, 20, 30, 40, 50]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_list_with_pages_sorted_by_a_relation_field_break_ties_by_id(monkeypatch, sort_desc):
+    repo = _view_over_tied_parents(monkeypatch)
+
+    await _assert_one_order_across_pages(
+        partial(repo.list_with, include=["child"], sort_by="child.name", sort_desc=sort_desc),
+        sort_desc,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_list_by_fields_pages_sorted_by_a_relation_field_break_ties_by_id(monkeypatch, sort_desc):
+    repo = _view_over_tied_parents(monkeypatch)
+
+    await _assert_one_order_across_pages(
+        partial(repo.list_by_fields, {"child_id": [1, 2]}, include=["child"], sort_by="child.name", sort_desc=sort_desc),
+        sort_desc,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_by", ["child.name", "child_id"])
+@pytest.mark.parametrize("sort_desc", [False, True])
+async def test_list_by_fields_pages_filtered_by_a_relation_field_break_ties_by_id(monkeypatch, sort_by, sort_desc):
+    repo = _view_over_tied_parents(monkeypatch)
+
+    await _assert_one_order_across_pages(
+        partial(
+            repo.list_by_fields,
+            {"child.name": {"in": ["Alpha", "Bravo"]}},
+            include=["child"],
+            sort_by=sort_by,
+            sort_desc=sort_desc,
+        ),
+        sort_desc,
+    )

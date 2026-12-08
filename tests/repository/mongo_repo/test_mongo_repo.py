@@ -49,7 +49,7 @@ class FakeCursor:
         self._limit = n
         return self
 
-    def sort(self, field: str, direction: int) -> "FakeCursor":
+    def sort(self, key_or_list: Any, direction: Optional[int] = None) -> "FakeCursor":
         return self
 
     async def to_list(self, length: int) -> Sequence[Mapping[str, Any]]:

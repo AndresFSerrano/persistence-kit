@@ -165,6 +165,27 @@ def _build_query(
             query[f] = v
     return query
 
+
+def _sort_spec(
+    mapper: EntityMapper[T, TId],
+    sort_by: str | None,
+    sort_desc: bool,
+    *,
+    paged: bool = True,
+) -> list[tuple[str, int]]:
+    """Requested field first and `_id` last, both in one direction; `_id` alone for an unsorted page."""
+    direction = -1 if sort_desc else 1
+    id_field = mapper.id_field()
+    if sort_by is None:
+        return [(id_field, direction)] if paged else []
+    if not mapper.has_attr(sort_by):
+        raise ValueError(f"Invalid sort attribute: {sort_by}")
+    field = _normalize_field(mapper, sort_by)
+    if field == id_field:
+        return [(field, direction)]
+    return [(field, direction), (id_field, direction)]
+
+
 async def _find_by_fields(
     col: AsyncIOMotorCollection,
     mapper: EntityMapper[T, TId],
@@ -181,14 +202,10 @@ async def _find_by_fields(
     if query is None:
         return []
 
+    sort_spec = _sort_spec(mapper, sort_by, sort_desc, paged=bool(offset) or limit is not None)
     cursor = col.find(query)
-
-    if sort_by is not None:
-        if not mapper.has_attr(sort_by):
-            raise ValueError(f"Invalid sort attribute: {sort_by}")
-        field = _normalize_field(mapper, sort_by)
-        direction = -1 if sort_desc else 1
-        cursor = cursor.sort(field, direction)
+    if sort_spec:
+        cursor = cursor.sort(sort_spec)
 
     if offset:
         cursor = cursor.skip(offset)
@@ -256,16 +273,8 @@ class MongoRepository(Repository[T, TId], Generic[T, TId]):
     ) -> Sequence[T]:
         await self._ensure_indexes()
 
-        cursor = self._col.find({})
-
-        if sort_by is not None:
-            if not self._mapper.has_attr(sort_by):
-                raise ValueError(f"Invalid sort attribute: {sort_by}")
-            field = _normalize_field(self._mapper, sort_by)
-            direction = -1 if sort_desc else 1
-            cursor = cursor.sort(field, direction)
-
-        cursor = cursor.skip(offset).limit(limit)
+        sort_spec = _sort_spec(self._mapper, sort_by, sort_desc)
+        cursor = self._col.find({}).sort(sort_spec).skip(offset).limit(limit)
         docs = await cursor.to_list(length=limit)
         return [self._mapper.from_document(d) for d in docs]
 

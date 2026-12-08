@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from typing import Optional, Sequence, TypeVar, Generic, Hashable, Mapping, Any
 try:
     from typing import override
@@ -22,9 +23,14 @@ from persistence_kit.repository.filter_ops import (
     is_range_dict,
     iter_range_ops,
 )
+from persistence_kit.repository.ordering import order_rows
 
 T = TypeVar("T")
 TId = TypeVar("TId", bound=Hashable)
+
+
+def _sort_value(entity: Any, *, field: str) -> Any:
+    return getattr(entity, field, None) or ""
 
 
 def _range_to_condition(attr: Attr, value: Mapping[str, Any]) -> ConditionBase | None:
@@ -162,11 +168,7 @@ class DynamoRepository(Repository[T, TId], Generic[T, TId]):
         sort_desc: bool = False,
     ) -> Sequence[T]:
         items = await asyncio.to_thread(self._scan_all)
-        entities = [self._mapper.from_item(i) for i in items]
-        if sort_by is not None:
-            if not self._mapper.has_attr(sort_by):
-                raise ValueError(f"Invalid sort attribute: {sort_by}")
-            entities.sort(key=lambda e: getattr(e, sort_by, None) or "", reverse=sort_desc)
+        entities = self._ordered([self._mapper.from_item(i) for i in items], sort_by, sort_desc)
         return entities[offset : offset + limit]
 
     @override
@@ -231,10 +233,8 @@ class DynamoRepository(Repository[T, TId], Generic[T, TId]):
         max_items = None if sort_by is not None or limit is None else offset + limit
         items = await asyncio.to_thread(self._scan_with_filter, filter_expr, max_items)
         entities = [self._mapper.from_item(i) for i in items]
-        if sort_by is not None:
-            if not self._mapper.has_attr(sort_by):
-                raise ValueError(f"Invalid sort attribute: {sort_by}")
-            entities.sort(key=lambda e: getattr(e, sort_by, None) or "", reverse=sort_desc)
+        if max_items is None:
+            entities = self._ordered(entities, sort_by, sort_desc)
         end = offset + limit if limit is not None else None
         return entities[offset:end]
 
@@ -262,6 +262,19 @@ class DynamoRepository(Repository[T, TId], Generic[T, TId]):
                 seen.add(val)
                 result.append(val)
         return result
+
+    def _ordered(self, entities: list[T], sort_by: str | None, sort_desc: bool) -> list[T]:
+        """Order of a complete scan: `sort_by` first and the id last, both in one direction."""
+        if sort_by is None:
+            return order_rows(entities, primary_key=self._mapper.id_of, descending=sort_desc)
+        if not self._mapper.has_attr(sort_by):
+            raise ValueError(f"Invalid sort attribute: {sort_by}")
+        return order_rows(
+            entities,
+            primary_key=self._mapper.id_of,
+            sort_value=partial(_sort_value, field=sort_by),
+            descending=sort_desc,
+        )
 
     def _read_item_count(self) -> int:
         return self._table.item_count

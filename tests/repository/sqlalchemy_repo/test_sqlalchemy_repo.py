@@ -3,6 +3,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 import pytest
 from sqlalchemy import Column, Integer, MetaData, String, Table
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import Delete, Insert, Select, Update
 
 from persistence_kit.repository.sqlalchemy_repo.sqlalchemy_repo import SqlAlchemyRepository, _select_by_fields
@@ -405,3 +406,55 @@ async def test_ensure_indexes_only_once_and_update_no_fields(monkeypatch):
     repo._inited = True
     await repo.update(Item(id=1, name="a", category=None))
     assert repo._engine.conn.statements == []
+
+
+def _order_by(stmt: Select) -> list[str]:
+    return [str(clause.compile(dialect=postgresql.dialect())) for clause in stmt._order_by_clauses]
+
+
+ORDER_BY_CASES = [
+    ("name", False, ["items.name ASC", "items.id ASC"]),
+    ("name", True, ["items.name DESC", "items.id DESC"]),
+    ("id", True, ["items.id DESC"]),
+    (None, False, ["items.id ASC"]),
+    (None, True, ["items.id DESC"]),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_by, sort_desc, expected", ORDER_BY_CASES)
+async def test_list_orders_by_the_sort_column_and_then_the_primary_key(sort_by, sort_desc, expected):
+    engine = FakeEngine()
+    repo = SqlAlchemyRepository[Item, int](engine, ItemMapper(build_table()), "item")
+    repo._inited = True
+
+    await repo.list(offset=4, limit=2, sort_by=sort_by, sort_desc=sort_desc)
+
+    assert _order_by(engine.conn.statements[0]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sort_by, sort_desc, expected", ORDER_BY_CASES)
+async def test_select_by_fields_orders_by_the_sort_column_and_then_the_primary_key(sort_by, sort_desc, expected):
+    engine = FakeEngine()
+
+    await _select_by_fields(
+        engine,
+        ItemMapper(build_table()),
+        {"category": "c1"},
+        offset=4,
+        limit=2,
+        sort_by=sort_by,
+        sort_desc=sort_desc,
+    )
+
+    assert _order_by(engine.conn.statements[0]) == expected
+
+
+@pytest.mark.asyncio
+async def test_list_rejects_an_unknown_sort_attribute():
+    repo = SqlAlchemyRepository[Item, int](FakeEngine(), ItemMapper(build_table()), "item")
+    repo._inited = True
+
+    with pytest.raises(ValueError):
+        await repo.list(sort_by="bad")

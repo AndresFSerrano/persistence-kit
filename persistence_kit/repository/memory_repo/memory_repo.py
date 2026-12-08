@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 from functools import partial
-from typing import Optional, Sequence, TypeVar, Generic, Callable, Hashable, Mapping, Any
+from typing import Optional, Sequence, TypeVar, Generic, Callable, Hashable, Iterable, Mapping, Any
 try:
     from typing import override
 except ImportError:
@@ -14,6 +14,7 @@ from persistence_kit.repository.filter_ops import (
     is_range_dict,
     match_criteria,
 )
+from persistence_kit.repository.ordering import order_rows
 from persistence_kit.repository.transaction_context import RowLocks, current_transaction, require_transaction
 
 T = TypeVar("T")
@@ -60,6 +61,17 @@ class MemoryRepository(Repository[T, TId], Generic[T, TId]):
         for name, ext in self._extractors.items():
             self._indexes[name][ext(saved)] = entity_id
 
+    def _ordered(self, rows: Iterable[T], sort_by: str | None, sort_desc: bool) -> list[T]:
+        """Insertion order without `sort_by`; otherwise that field and then the id, both in one direction."""
+        if sort_by is None:
+            return list(rows)
+        return order_rows(
+            rows,
+            primary_key=self._id_getter,
+            sort_value=partial(_get_field_value, field=sort_by),
+            descending=sort_desc,
+        )
+
     @override
     async def add(self, entity: T) -> None:
         eid = self._id_getter(entity)
@@ -84,12 +96,7 @@ class MemoryRepository(Repository[T, TId], Generic[T, TId]):
         sort_by: str | None = None,
         sort_desc: bool = False,
     ) -> Sequence[T]:
-        vals = list(self._items.values())
-        if sort_by is not None:
-            vals.sort(
-                key=lambda e: _get_field_value(e, sort_by),
-                reverse=sort_desc,
-            )
+        vals = self._ordered(self._items.values(), sort_by, sort_desc)
         return [_detached(entity) for entity in vals[offset: offset + limit]]
 
     @override
@@ -155,11 +162,7 @@ class MemoryRepository(Repository[T, TId], Generic[T, TId]):
         for ent in self._items.values():
             if match_criteria(criteria, lambda field: _get_field_value(ent, field)):
                 matched.append(ent)
-        if sort_by is not None:
-            matched.sort(
-                key=lambda e: _get_field_value(e, sort_by),
-                reverse=sort_desc,
-            )
+        matched = self._ordered(matched, sort_by, sort_desc)
         if offset:
             matched = matched[offset:]
         if limit is not None:
