@@ -8,6 +8,12 @@ TId = TypeVar("TId", bound=Hashable)
 
 
 class Repository(ABC, Generic[T, TId]):
+    """Storage-agnostic repository of one entity.
+
+    A sorted listing orders by `sort_by` and then by the primary key, both in the `sort_desc`
+    direction, so rows that tie on `sort_by` keep one order across pages.
+    """
+
     @abstractmethod
     async def add(self, entity: T) -> None: ...
 

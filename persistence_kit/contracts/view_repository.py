@@ -8,6 +8,12 @@ TId = TypeVar("TId", bound=Hashable)
 
 
 class ViewRepository(ABC, Generic[T, TId]):
+    """Repository that returns rows with their relations populated.
+
+    A sorted listing, by an own field or by a field of a relation, breaks ties by the primary
+    key in the `sort_desc` direction, the same order `Repository` gives.
+    """
+
     @abstractmethod
     async def get_with(self, entity_id: TId, include: Sequence[str]) -> Optional[dict]: ...
 

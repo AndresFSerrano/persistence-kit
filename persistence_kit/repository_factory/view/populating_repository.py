@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, is_dataclass
+from functools import partial
+from operator import itemgetter
 from typing import Any, Callable, Generic, Hashable, Iterable, Mapping, Optional, Sequence, TypeVar
 
 from persistence_kit.contracts.repository import Repository
@@ -10,6 +12,7 @@ from persistence_kit.repository.filter_ops import (
     iter_criteria_groups,
     match_criteria,
 )
+from persistence_kit.repository.ordering import order_rows
 from persistence_kit.repository_factory.registry.entity_registry import get_entity_config
 
 T = TypeVar("T")
@@ -44,6 +47,14 @@ def _get_nested_value(payload: Mapping[str, Any], path: str) -> Any:
         if current is None:
             return None
     return current
+
+
+def _paired_entity_id(pair: tuple[Any, Any]) -> Any:
+    return _field_from_entity(pair[0], "id")
+
+
+def _populated_sort_value(pair: tuple[Any, Mapping[str, Any]], *, sort_by: str) -> Any:
+    return _normalize_sort_value(_get_nested_value(pair[1], sort_by))
 
 
 def _criteria_has_nested_fields(criteria: Mapping[str, Any]) -> bool:
@@ -176,10 +187,11 @@ class PopulatingRepository(ViewRepository[T, TId], Repository[T, TId], Generic[T
     ) -> list[tuple[T, dict]]:
         if sort_by is None:
             return rows
-        return sorted(
+        return order_rows(
             rows,
-            key=lambda pair: _normalize_sort_value(_get_nested_value(pair[1], sort_by)),
-            reverse=sort_desc,
+            primary_key=_paired_entity_id,
+            sort_value=partial(_populated_sort_value, sort_by=sort_by),
+            descending=sort_desc,
         )
 
     def _row_matches_criteria(
@@ -356,12 +368,17 @@ class PopulatingRepository(ViewRepository[T, TId], Repository[T, TId], Generic[T
         sort_desc: bool,
         lookup_cache: dict[tuple[str, str, Hashable], Any],
     ) -> list[T]:
-        decorated: list[tuple[Any, T]] = []
+        decorated: list[tuple[T, Any]] = []
         for it in items:
             raw = await self._value_for_nested_sort(it, sort_by, lookup_cache)
-            decorated.append((_normalize_sort_value(raw), it))
-        decorated.sort(key=lambda pair: pair[0], reverse=sort_desc)
-        return [it for _, it in decorated]
+            decorated.append((it, _normalize_sort_value(raw)))
+        ordered = order_rows(
+            decorated,
+            primary_key=_paired_entity_id,
+            sort_value=itemgetter(1),
+            descending=sort_desc,
+        )
+        return [it for it, _ in ordered]
 
     async def _populate(
         self,

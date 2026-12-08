@@ -155,6 +155,23 @@ def _build_where_clauses(
     return clauses
 
 
+def _order_by(
+    table: Table,
+    mapper: SqlAlchemyEntityMapper[T, TId],
+    sort_by: str | None,
+    sort_desc: bool,
+) -> list[Any]:
+    """Requested column first and primary key last, both in one direction, so tied rows keep one order."""
+    columns = [mapper.id_column()]
+    if sort_by is not None:
+        if not mapper.has_attr(sort_by):
+            raise ValueError(f"Invalid sort attribute: {sort_by}")
+        sort_column = mapper.attr_to_storage(sort_by)
+        if sort_column != columns[0]:
+            columns.insert(0, sort_column)
+    return [table.c[name].desc() if sort_desc else table.c[name].asc() for name in columns]
+
+
 async def _select_by_fields(
     engine: AsyncEngine,
     mapper: SqlAlchemyEntityMapper[T, TId],
@@ -173,16 +190,7 @@ async def _select_by_fields(
         return []
 
     stmt = select(table).where(and_(*clauses))
-
-    if sort_by is not None:
-        if not mapper.has_attr(sort_by):
-            raise ValueError(f"Invalid sort attribute: {sort_by}")
-        sort_col_name = mapper.attr_to_storage(sort_by)
-    else:
-        sort_col_name = mapper.id_column()
-
-    sort_col = table.c[sort_col_name]
-    stmt = stmt.order_by(sort_col.desc() if sort_desc else sort_col.asc()).offset(offset)
+    stmt = stmt.order_by(*_order_by(table, mapper, sort_by, sort_desc)).offset(offset)
 
     if limit is not None:
         stmt = stmt.limit(limit)
@@ -292,18 +300,9 @@ class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
     ) -> Sequence[T]:
         await self._ensure_indexes()
         table = self._mapper.table()
-
-        if sort_by is not None:
-            if not self._mapper.has_attr(sort_by):
-                raise ValueError(f"Invalid sort attribute: {sort_by}")
-            col_name = self._mapper.attr_to_storage(sort_by)
-        else:
-            col_name = self._mapper.id_column()
-
-        col = table.c[col_name]
         stmt = (
             select(table)
-            .order_by(col.desc() if sort_desc else col.asc())
+            .order_by(*_order_by(table, self._mapper, sort_by, sort_desc))
             .offset(offset)
             .limit(limit)
         )
