@@ -4,6 +4,7 @@ from typing import Any, Dict, Hashable, Mapping, Optional, Sequence
 
 import pytest
 
+from persistence_kit.repository import QueryError
 from persistence_kit.repository_factory.view.populating_repository import (
     PopulatingRepository,
     _to_dict,
@@ -76,6 +77,14 @@ class FakeInnerRepo:
         self.list_by_fields_calls.append(payload)
         return self.entities
 
+    async def sum_by_fields(self, criteria: Mapping[str, Hashable], **options: Any):
+        self.called["sum_by_fields"] = {"criteria": dict(criteria), **options}
+        return [{"child_id": 1, "amount": 7, "row_count": 2}]
+
+    async def count_groups(self, criteria: Mapping[str, Hashable], **options: Any) -> int:
+        self.called["count_groups"] = {"criteria": dict(criteria), **options}
+        return 3
+
 
 class FakeChildRepo:
     def __init__(self, by_id: Dict[int, Child], by_code: Dict[str, Child]):
@@ -125,6 +134,10 @@ class FakeInfoRepo:
         if index == "code":
             return self.by_code.get(value)
         return None
+
+
+def _no_repo(entity_key: str) -> None:
+    return None
 
 
 def test_to_dict_dataclass():
@@ -238,6 +251,46 @@ async def test_count_and_count_by_fields_delegate_to_inner():
     repo = PopulatingRepository("parent", inner, lambda _: None)
     assert await repo.count() == 2
     assert await repo.count_by_fields({"id": 10}) == 1
+
+
+@pytest.mark.asyncio
+async def test_sums_and_group_counts_delegate_to_inner():
+    parent = Parent(id=10, child_id=1, child_ids=[])
+    inner = FakeInnerRepo(parent)
+    repo = PopulatingRepository("parent", inner, _no_repo)
+
+    rows = await repo.sum_by_fields(
+        {"id": 10}, sums=["amount"], group_by=["child_id"], offset=2, limit=5, sort_by="amount", sort_desc=True
+    )
+    total = await repo.count_groups({"id": 10}, group_by=["child_id"])
+
+    assert rows == [{"child_id": 1, "amount": 7, "row_count": 2}]
+    assert total == 3
+    assert inner.called["sum_by_fields"] == {
+        "criteria": {"id": 10},
+        "sums": ["amount"],
+        "group_by": ["child_id"],
+        "offset": 2,
+        "limit": 5,
+        "sort_by": "amount",
+        "sort_desc": True,
+    }
+    assert inner.called["count_groups"] == {"criteria": {"id": 10}, "group_by": ["child_id"]}
+
+
+@pytest.mark.asyncio
+async def test_sums_refuse_criteria_on_a_field_of_a_relation():
+    inner = FakeInnerRepo(Parent(id=10, child_id=1, child_ids=[]))
+    repo = PopulatingRepository("parent", inner, _no_repo)
+    criteria = {"or": [{"id": 10}, {"child.name": {"icontains": "mat"}}]}
+
+    with pytest.raises(QueryError, match="field of a relation"):
+        await repo.sum_by_fields(criteria, sums=["amount"])
+    with pytest.raises(QueryError, match="field of a relation"):
+        await repo.count_groups(criteria, group_by=["child_id"])
+
+    assert "sum_by_fields" not in inner.called
+    assert "count_groups" not in inner.called
 
 
 @pytest.mark.asyncio

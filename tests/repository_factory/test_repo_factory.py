@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from persistence_kit import Database
+from persistence_kit.repository import NonNumericFieldError, UnknownFieldError
 from persistence_kit.repository_factory.factory.repository_factory import (
     _ensure_ready,
     _init_registry,
@@ -103,9 +104,16 @@ def test_repo_cached_memory(monkeypatch):
         def __class_getitem__(cls, item):
             return cls
 
-        def __init__(self, id_getter: Callable[[Any], Any], unique_indexes: Dict[str, Callable[[Any], Any]]):
+        def __init__(
+            self,
+            id_getter: Callable[[Any], Any],
+            unique_indexes: Dict[str, Callable[[Any], Any]],
+            *,
+            entity_type: Any = None,
+        ):
             captured["id_getter"] = id_getter
             captured["unique_indexes"] = unique_indexes
+            captured["entity_type"] = entity_type
 
     monkeypatch.setattr(rf, "RepoSettings", FakeSettings)
     monkeypatch.setattr(rf, "MemoryRepository", FakeMemoryRepo)
@@ -115,6 +123,7 @@ def test_repo_cached_memory(monkeypatch):
     entity = DummyEntity(id=uuid4(), name="x")
     assert isinstance(repo, FakeMemoryRepo)
     assert captured["id_getter"](entity) == entity.id
+    assert captured["entity_type"] is DummyEntity
 
 
 def test_repo_cached_mongo(monkeypatch):
@@ -357,6 +366,10 @@ def _order_config(indexes: Any) -> Dict[str, Any]:
     return {"entity": Order, "collection": "orders", "indexes": indexes}
 
 
+def _order_without_indexes(entity_key: str) -> Dict[str, Any]:
+    return _order_config(None)
+
+
 def _fake_settings(database: Database):
     class FakeSettings:
         repo_database = database
@@ -421,6 +434,24 @@ def test_repo_cached_memory_accepts_composite_indexes(monkeypatch):
 
     repo = _repo_cached("order", Database.MEMORY)
     assert repo.__class__.__name__ == "MemoryRepository"
+
+
+@pytest.mark.asyncio
+async def test_a_memory_repository_from_the_factory_checks_the_fields_of_its_entity(monkeypatch):
+    import persistence_kit.repository_factory.factory.repository_factory as rf
+
+    monkeypatch.setattr(rf, "RepoSettings", _fake_settings(Database.MEMORY))
+    monkeypatch.setattr(rf, "get_entity_config", _order_without_indexes)
+
+    repo = _repo_cached("order", Database.MEMORY)
+
+    with pytest.raises(UnknownFieldError):
+        await repo.sum_by_fields({}, sums=["missing"])
+    with pytest.raises(NonNumericFieldError):
+        await repo.sum_by_fields({}, sums=["status"])
+    with pytest.raises(UnknownFieldError):
+        await repo.count_groups({}, group_by=["missing"])
+    assert await repo.count_groups({}, group_by=["region"]) == 0
 
 
 def test_repo_cached_dynamodb_rejects_composite_indexes(monkeypatch):

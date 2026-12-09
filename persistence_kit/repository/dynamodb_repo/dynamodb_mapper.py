@@ -104,6 +104,9 @@ class DynamoMapper:
     def unique_fields(self) -> dict[str, str]:
         return self._unique_fields
 
+    def entity_type(self) -> Type[T]:
+        return self._entity_type
+
     def has_attr(self, name: str) -> bool:
         return name in self._field_names
 

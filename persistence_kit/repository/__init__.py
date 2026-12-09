@@ -1,8 +1,11 @@
 from .errors import (
+    NonNumericFieldError,
+    QueryError,
     RepeatedActionError,
     TransactionError,
     TransactionNotSupportedError,
     TransactionRequiredError,
+    UnknownFieldError,
 )
 from .memory_repo import MemoryRepository
 from .mongo_repo import DataclassMapper, MongoRepository
@@ -27,4 +30,7 @@ __all__ = [
     "TransactionError",
     "TransactionNotSupportedError",
     "TransactionRequiredError",
+    "QueryError",
+    "UnknownFieldError",
+    "NonNumericFieldError",
 ]
