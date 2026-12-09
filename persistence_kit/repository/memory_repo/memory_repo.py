@@ -14,6 +14,12 @@ from persistence_kit.repository.filter_ops import (
     is_range_dict,
     match_criteria,
 )
+from persistence_kit.repository.grouped_sums import (
+    aggregate_rows,
+    count_row_groups,
+    group_fields,
+    plan_grouped_sums,
+)
 from persistence_kit.repository.ordering import order_rows
 from persistence_kit.repository.transaction_context import RowLocks, current_transaction, require_transaction
 
@@ -35,8 +41,11 @@ class MemoryRepository(Repository[T, TId], Generic[T, TId]):
         self,
         id_getter: Callable[[T], TId],
         unique_indexes: dict[str, Callable[[T], Hashable]] | None = None,
+        *,
+        entity_type: type[T] | None = None,
     ) -> None:
         self._id_getter = id_getter
+        self._entity_type = entity_type
         self._items: dict[TId, T] = {}
         self._indexes: dict[str, dict[Hashable, TId]] = {k: {} for k in (unique_indexes or {})}
         self._extractors: dict[str, Callable[[T], Hashable]] = dict(unique_indexes or {})
@@ -71,6 +80,18 @@ class MemoryRepository(Repository[T, TId], Generic[T, TId]):
             sort_value=partial(_get_field_value, field=sort_by),
             descending=sort_desc,
         )
+
+    def _matching_rows(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+    ) -> list[T]:
+        if not criteria:
+            return list(self._items.values())
+        return [
+            entity
+            for entity in self._items.values()
+            if match_criteria(criteria, partial(_get_field_value, entity))
+        ]
 
     @override
     async def add(self, entity: T) -> None:
@@ -187,3 +208,36 @@ class MemoryRepository(Repository[T, TId], Generic[T, TId]):
                 continue
             seen.append(value)
         return seen
+
+    @override
+    async def sum_by_fields(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        sums: Sequence[str],
+        group_by: Sequence[str] = (),
+        offset: int = 0,
+        limit: Optional[int] = 50,
+        sort_by: str | None = None,
+        sort_desc: bool = False,
+    ) -> Sequence[dict[str, Any]]:
+        plan = plan_grouped_sums(
+            self._entity_type,
+            sums=sums,
+            group_by=group_by,
+            offset=offset,
+            limit=limit,
+            sort_by=sort_by,
+            sort_desc=sort_desc,
+        )
+        return aggregate_rows(self._matching_rows(criteria), plan, _get_field_value)
+
+    @override
+    async def count_groups(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        group_by: Sequence[str],
+    ) -> int:
+        grouped = group_fields(self._entity_type, group_by)
+        return count_row_groups(self._matching_rows(criteria), grouped, _get_field_value)

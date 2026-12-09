@@ -45,8 +45,8 @@ ada = await repo.get_by_index("email", "ada@example.org")
 ```
 
 The repository protocol is small and the same for every backend: `add`, `get`,
-`update`, `delete`, `get_by_index`, `list`, `list_by_fields`, `count` and
-`count_by_fields`.
+`update`, `delete`, `get_by_index`, `list`, `list_by_fields`, `count`,
+`count_by_fields`, `sum_by_fields` and `count_groups`.
 
 Switch `database` to `Database.POSTGRES` and the same code talks to PostgreSQL.
 That is the whole point of the kit.
@@ -134,6 +134,61 @@ page = await orders.list_by_fields(
   repeat: pass `sort_by="id"` there when the pages must not overlap.
 - The order is fixed, the data is not: a row added or deleted between two
   requests still shifts the rows after it, as with any `offset`.
+
+## Sums by group
+
+`sum_by_fields` adds up numeric fields where the rows live and returns one row
+per group, so a report neither pulls every row into Python nor keeps a summary
+table that drifts:
+
+```python
+november = {"day": {"gte": "2026-11-01", "lte": "2026-11-30"}}
+
+page = await usage.sum_by_fields(
+    november,
+    group_by=["rule_id", "model"],
+    sums=["messages", "tokens", "cost"],
+    sort_by="cost",
+    sort_desc=True,
+    offset=0,
+    limit=20,
+)                                   # GROUP BY rule_id, model ORDER BY SUM(cost) DESC, ...
+groups = await usage.count_groups(november, group_by=["rule_id", "model"])
+
+page[0]
+# {"rule_id": UUID("..."), "model": "turbo", "messages": 5, "tokens": 100, "cost": 0.75, "row_count": 2}
+```
+
+- `criteria` is what `list_by_fields` takes: values, lists, ranges, text and
+  `and`/`or` groups. Empty criteria take every row, as in `count_by_fields`.
+- Each row is a dict with the `group_by` values, one key per summed field and
+  `row_count`, the number of rows in the group. A null adds zero. The sum of an
+  `int` field is an `int` and the sum of a `float` field is a `float`.
+- Group values come back as the backend loads them into an entity: a `UUID` is a
+  `UUID`, a date kept as text stays text, and an enum is its stored value (the
+  member itself in memory).
+- Without `group_by` there is exactly one row, the total, also when nothing
+  matches: its sums and its `row_count` are zero. With `group_by`, nothing
+  matching means no rows.
+- `sort_by` takes a grouped field, a summed field or `"row_count"`. Groups that
+  tie follow the `group_by` fields, in the `sort_desc` direction too, so walking
+  the pages never repeats a group and never skips one. Nulls are the smallest
+  value in every backend. Without `sort_by` the groups follow the `group_by`
+  fields.
+- `offset` and `limit` cut groups, not rows, and `limit=None` returns them all.
+  `count_groups` gives the number of groups before paging. It is its own call so
+  a page that shows no total does not pay for one.
+- Postgres and SQLite run one `GROUP BY` statement and Mongo one aggregation
+  pipeline. Memory adds up in Python. DynamoDB scans the table with the filter
+  and adds up in Python, as it does for every query.
+- A field the entity does not have raises `UnknownFieldError` and a sum over a
+  field that is not an `int` or a `float` raises `NonNumericFieldError`. Anything
+  else that cannot be run as asked, such as a field both grouped and summed or a
+  `sort_by` outside the result, raises `QueryError`, their base and a
+  `ValueError`. The three are in `persistence_kit.repository`.
+- `get_repo_view(...)` hands the call to the repository it wraps and refuses
+  criteria on a field of a relation, such as `"rule.owner_id"`: filter by the
+  ids of the related rows instead.
 
 ## Transactions
 
@@ -1029,7 +1084,7 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **1294 tests passing** (version 3.31.1). Async tests use
+Current baseline: **1403 tests passing** (version 3.32.0). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is
@@ -1038,7 +1093,9 @@ throwaway `docker run -d --rm -p 127.0.0.1:27047:27017 mongo:7` with
 `PERSISTENCE_KIT_TEST_MONGO_DSN=mongodb://127.0.0.1:27047`. Each test uses its
 own database and drops it. The same variable turns on the four page-order tests
 of `tests/repository/mongo_repo/test_mongo_repo_ordering.py` that walk a real
-collection; the rest of that file runs against a fake.
+collection; the rest of that file runs against a fake. It also runs the grouped
+sums of `tests/repository/mongo_repo/test_mongo_repo_sums.py` a second time,
+through the aggregation pipeline of a real server instead of the fake one.
 
 `tests/test_capabilities.py` guards the lazy-import promise: it fails if merely
 importing `persistence_kit` drags in fastapi, pyjwt, boto3 or jinja2.

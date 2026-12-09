@@ -23,6 +23,12 @@ from persistence_kit.repository.filter_ops import (
     is_range_dict,
     iter_range_ops,
 )
+from persistence_kit.repository.grouped_sums import (
+    aggregate_rows,
+    count_row_groups,
+    group_fields,
+    plan_grouped_sums,
+)
 from persistence_kit.repository.ordering import order_rows
 
 T = TypeVar("T")
@@ -31,6 +37,10 @@ TId = TypeVar("TId", bound=Hashable)
 
 def _sort_value(entity: Any, *, field: str) -> Any:
     return getattr(entity, field, None) or ""
+
+
+def _field_value(entity: Any, field: str) -> Any:
+    return getattr(entity, field, None)
 
 
 def _range_to_condition(attr: Attr, value: Mapping[str, Any]) -> ConditionBase | None:
@@ -262,6 +272,52 @@ class DynamoRepository(Repository[T, TId], Generic[T, TId]):
                 seen.add(val)
                 result.append(val)
         return result
+
+    @override
+    async def sum_by_fields(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        sums: Sequence[str],
+        group_by: Sequence[str] = (),
+        offset: int = 0,
+        limit: Optional[int] = 50,
+        sort_by: str | None = None,
+        sort_desc: bool = False,
+    ) -> Sequence[dict[str, Any]]:
+        plan = plan_grouped_sums(
+            self._mapper.entity_type(),
+            sums=sums,
+            group_by=group_by,
+            offset=offset,
+            limit=limit,
+            sort_by=sort_by,
+            sort_desc=sort_desc,
+        )
+        return aggregate_rows(await self._matching_entities(criteria), plan, _field_value)
+
+    @override
+    async def count_groups(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        group_by: Sequence[str],
+    ) -> int:
+        grouped = group_fields(self._mapper.entity_type(), group_by)
+        return count_row_groups(await self._matching_entities(criteria), grouped, _field_value)
+
+    async def _matching_entities(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+    ) -> list[T]:
+        if not criteria:
+            items = await asyncio.to_thread(self._scan_all)
+        else:
+            filter_expr = _build_filter(self._mapper, criteria)
+            if filter_expr is False:
+                return []
+            items = await asyncio.to_thread(self._scan_with_filter, filter_expr)
+        return [self._mapper.from_item(item) for item in items]
 
     def _ordered(self, entities: list[T], sort_by: str | None, sort_desc: bool) -> list[T]:
         """Order of a complete scan: `sort_by` first and the id last, both in one direction."""

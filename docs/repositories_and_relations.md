@@ -43,6 +43,8 @@ Available methods:
 - `count_by_fields(criteria)`
 - `list_by_fields(criteria, offset=0, limit=50|None, sort_by=None, sort_desc=False)`
 - `distinct_values(field_name, criteria=None)`
+- `sum_by_fields(criteria, sums, group_by=(), offset=0, limit=50|None, sort_by=None, sort_desc=False)`
+- `count_groups(criteria, group_by)`
 
 Implementations:
 
@@ -102,6 +104,89 @@ Indexes:
 - Postgres and SQLite work without it; Mongo then sorts in memory, also when the
   sort field alone has an index
 
+### Grouped Sums
+
+File: `persistence_kit/repository/grouped_sums.py`
+
+`sum_by_fields` adds up the `sums` fields over the rows that match `criteria` and
+returns one dict per combination of the `group_by` values. `count_groups` returns
+how many of those combinations there are, before `offset` and `limit`.
+
+Arguments:
+
+- `criteria`: the grammar of `list_by_fields`. Empty criteria take every row, as
+  in `count_by_fields`
+- `sums`: one or more fields declared as `int` or `float`, optional or not
+- `group_by`: zero or more fields of the entity. A field cannot be in both lists,
+  nor twice in one
+- `sort_by`: a field of `group_by`, a field of `sums` or `"row_count"`
+- `offset`, `limit`: applied to groups. `limit=None` returns every group
+
+Each row:
+
+- the `group_by` values, under the field names and in that order
+- one key per field of `sums`. A null adds zero and a group with only nulls sums
+  zero. The value is an `int` for an `int` field and a `float` for a `float`
+  field, also when the database hands back a `Decimal`
+- `row_count`, the number of rows in the group. A field with that name cannot be
+  grouped or summed
+
+Group values are the ones the backend puts into an entity when it loads it:
+`UUID` values are `UUID`, dates stored as text stay text, and an enum is the
+value that was stored (`MemoryRepository` holds the entities themselves, so there
+it is the enum member).
+
+No matching rows:
+
+- with `group_by`: no rows, and `count_groups` is `0`
+- without `group_by`: one row with every sum and `row_count` at zero, and
+  `count_groups` is `1`. That total row is paged like any group, so `offset=1`
+  or `limit=0` leaves nothing
+- criteria that can let nothing through, such as an `and` group with an empty
+  list, give the same result without querying the store
+
+Order:
+
+- by `sort_by` and then by the `group_by` fields in the order given, all in the
+  `sort_desc` direction, so the descending list is the ascending one reversed
+- without `sort_by`, by the `group_by` fields
+- a null group value is smaller than any other value in every backend: first
+  when ascending, last when descending
+
+How each backend applies it:
+
+- `SqlAlchemyRepository` (Postgres and SQLite) runs one statement with
+  `COALESCE(SUM(...), 0)`, `COUNT(*)`, `GROUP BY`, `ORDER BY`, `LIMIT` and
+  `OFFSET`. Each grouped column is ordered as `column IS NULL` and then the
+  column, which places nulls the same way on both databases. `count_groups` is a
+  `COUNT(*)` over the `SELECT DISTINCT` of the grouped columns
+- `MongoRepository` runs one pipeline: `$match` with the query `list_by_fields`
+  builds, `$group` with `$sum`, `$sort`, `$skip` and `$limit`. A missing field
+  and a null fall in the same group. `count_groups` ends the pipeline with
+  `$count`
+- `MemoryRepository` filters with the criteria matcher and adds up in Python.
+  Built by the factory it knows its entity and checks the fields. Built by hand
+  without `entity_type=` it takes the field names as given, types each sum by
+  the values it finds and refuses a value that is not a number
+- `DynamoRepository` scans the table with the filter, loads the entities and
+  adds up in Python
+
+Errors, all in `persistence_kit.repository` and all `ValueError`:
+
+- `UnknownFieldError`: a field of `group_by`, `sums` or `sort_by` is not on the
+  entity. Its `field` attribute names it
+- `NonNumericFieldError`: a field of `sums` is not an `int` or a `float`
+  (`bool` does not count). Its `field` attribute names it
+- `QueryError`, the base of both: a field grouped and summed at once, a repeated
+  field, a `group_by` field that holds a list or a dict, no `sums`, a `sort_by`
+  that is not part of the result, or a negative `offset` or `limit`
+
+Indexes:
+
+- the filter is what an index helps: declare one that starts with the fields of
+  the criteria, `"indexes": {"by_day": ["day"]}`
+- the order is computed over the groups, after adding up, so no index serves it
+
 ### Transactions
 
 File: `persistence_kit/repository/transaction.py`
@@ -158,6 +243,7 @@ File: `persistence_kit/repository_factory/view/populating_repository.py`
 - supports reverse relations through `target_field`
 - supports join-like relations through `through`
 - delegates `count`, `count_by_fields` and `distinct_values` to the inner repository
+- delegates `sum_by_fields` and `count_groups` too, and raises `QueryError` when their criteria name a field of a relation such as `"room.block_number"`, because those sums run in the store
 
 Important notes:
 
@@ -301,9 +387,28 @@ rows = await repo_view.list_by_fields(
 )
 ```
 
+Sums by group, one page and the number of groups:
+
+```python
+criteria = {"day": {"gte": "2026-11-01", "lte": "2026-11-30"}, "model": ["turbo", "basic"]}
+
+rows = await repo.sum_by_fields(
+    criteria,
+    group_by=["rule_id", "model"],
+    sums=["messages", "tokens", "cost"],
+    sort_by="cost",
+    sort_desc=True,
+    offset=0,
+    limit=20,
+)
+groups = await repo.count_groups(criteria, group_by=["rule_id", "model"])
+total = (await repo.sum_by_fields(criteria, sums=["messages", "tokens", "cost"]))[0]
+```
+
 ## Recommendations
 
 - use `Repository` when you do not need relations
 - use `ViewRepository` only when you need populated data
 - keep `include` minimal
 - prefer paginated and filtered queries over post-filtering in memory
+- prefer `sum_by_fields` over listing rows to add them up in the application

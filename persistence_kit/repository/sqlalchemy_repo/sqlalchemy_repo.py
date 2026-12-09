@@ -8,7 +8,7 @@ try:
 except ImportError:
     from typing_extensions import override
 
-from sqlalchemy import Table, select, insert, update as sql_update, delete as sql_delete, Index, and_, or_, func, distinct, String, cast
+from sqlalchemy import Table, select, insert, update as sql_update, delete as sql_delete, Index, and_, or_, func, distinct, String, cast, literal_column
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from persistence_kit.contracts.repository import Repository
@@ -20,6 +20,15 @@ from persistence_kit.repository.filter_ops import (
     iter_range_ops,
     normalize_search_text,
     tokenize_search_text,
+)
+from persistence_kit.repository.grouped_sums import (
+    ROW_COUNT,
+    SumPlan,
+    build_row,
+    empty_result,
+    group_fields,
+    order_fields,
+    plan_grouped_sums,
 )
 from persistence_kit.repository.sqlalchemy_repo.schema_evolve import (
     _safe_identifier,
@@ -220,6 +229,79 @@ async def _count_by_fields(
     return int(value)
 
 
+def _nulls_smallest(column: Any, descending: bool) -> list[Any]:
+    if descending:
+        return [column.is_(None).asc(), column.desc()]
+    return [column.is_(None).desc(), column.asc()]
+
+
+def _group_order_by(plan: SumPlan, columns: Mapping[str, Any]) -> list[Any]:
+    ordering: list[Any] = []
+    for name in order_fields(plan):
+        column = columns[name]
+        if name in plan.group_by:
+            ordering.extend(_nulls_smallest(column, plan.sort_desc))
+        else:
+            ordering.append(column.desc() if plan.sort_desc else column.asc())
+    return ordering
+
+
+async def _sum_by_fields(
+    engine: AsyncEngine,
+    mapper: SqlAlchemyEntityMapper[T, TId],
+    criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+    plan: SumPlan,
+) -> Sequence[dict[str, Any]]:
+    table = mapper.table()
+    clauses = _build_where_clauses(table, mapper, criteria or {})
+    if clauses is None:
+        return empty_result(plan)
+
+    columns: dict[str, Any] = {name: table.c[mapper.attr_to_storage(name)] for name in plan.group_by}
+    group_columns = list(columns.values())
+    for name in plan.sums:
+        columns[name] = func.coalesce(func.sum(table.c[mapper.attr_to_storage(name)]), literal_column("0"))
+    columns[ROW_COUNT] = func.count()
+
+    stmt = select(*columns.values()).select_from(table)
+    if clauses:
+        stmt = stmt.where(and_(*clauses))
+    if group_columns:
+        stmt = stmt.group_by(*group_columns).order_by(*_group_order_by(plan, columns))
+    stmt = stmt.offset(plan.offset)
+    if plan.limit is not None:
+        stmt = stmt.limit(plan.limit)
+
+    async with _connect(engine) as conn:
+        res = await conn.execute(stmt)
+        rows = res.all()
+
+    grouped = len(group_columns)
+    return [build_row(plan, row[:grouped], row[grouped:-1], row[-1]) for row in rows]
+
+
+async def _count_groups(
+    engine: AsyncEngine,
+    mapper: SqlAlchemyEntityMapper[T, TId],
+    criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+    group_by: Sequence[str],
+) -> int:
+    if not group_by:
+        return 1
+    table = mapper.table()
+    clauses = _build_where_clauses(table, mapper, criteria or {})
+    if clauses is None:
+        return 0
+    groups = select(*(table.c[mapper.attr_to_storage(name)] for name in group_by)).distinct()
+    if clauses:
+        groups = groups.where(and_(*clauses))
+    stmt = select(func.count()).select_from(groups.subquery())
+    async with _connect(engine) as conn:
+        res = await conn.execute(stmt)
+        value = res.scalar_one()
+    return int(value)
+
+
 class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
     def __init__(
         self,
@@ -414,3 +496,38 @@ class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
             res = await conn.execute(stmt)
             values = res.scalars().all()
         return [value for value in values if value is not None]
+
+    @override
+    async def sum_by_fields(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        sums: Sequence[str],
+        group_by: Sequence[str] = (),
+        offset: int = 0,
+        limit: Optional[int] = 50,
+        sort_by: str | None = None,
+        sort_desc: bool = False,
+    ) -> Sequence[dict[str, Any]]:
+        plan = plan_grouped_sums(
+            self._mapper.entity_type(),
+            sums=sums,
+            group_by=group_by,
+            offset=offset,
+            limit=limit,
+            sort_by=sort_by,
+            sort_desc=sort_desc,
+        )
+        await self._ensure_indexes()
+        return await _sum_by_fields(self._engine, self._mapper, criteria, plan)
+
+    @override
+    async def count_groups(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        group_by: Sequence[str],
+    ) -> int:
+        grouped = group_fields(self._mapper.entity_type(), group_by)
+        await self._ensure_indexes()
+        return await _count_groups(self._engine, self._mapper, criteria, grouped)

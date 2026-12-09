@@ -83,6 +83,7 @@ def _repo_cached(entity_key: str, resolved: Database) -> Repository[Any, UUID]:
         return MemoryRepository[Any, UUID](
             id_getter=lambda e: e.id,
             unique_indexes=_to_memory_unique(config.get("unique")),
+            entity_type=entity_type,
         )
 
     if resolved is Database.MONGO:

@@ -21,6 +21,16 @@ from persistence_kit.repository.filter_ops import (
     normalize_search_text,
     tokenize_search_text,
 )
+from persistence_kit.repository.grouped_sums import (
+    ROW_COUNT,
+    SumPlan,
+    build_row,
+    empty_result,
+    group_fields,
+    order_fields,
+    page_rows,
+    plan_grouped_sums,
+)
 
 T = TypeVar("T")
 TId = TypeVar("TId", bound=Hashable)
@@ -41,6 +51,7 @@ class EntityMapper(Protocol[T, TId]):
     def from_document(self, doc: Mapping) -> T: ...
     def id_field(self) -> str: ...
     def unique_fields(self) -> dict[str, str]: ...
+    def entity_type(self) -> type[T]: ...
     def has_attr(self, name: str) -> bool: ...
     def attr_to_storage(self, name: str) -> str: ...
 
@@ -215,6 +226,52 @@ async def _find_by_fields(
     docs = await cursor.to_list(length=0 if limit is None else limit)
     return [mapper.from_document(d) for d in docs]
 
+
+def _group_id(mapper: EntityMapper[T, TId], group_by: Sequence[str]) -> dict[str, Any] | None:
+    if not group_by:
+        return None
+    return {
+        f"group_{position}": {"$ifNull": [f"${_normalize_field(mapper, name)}", None]}
+        for position, name in enumerate(group_by)
+    }
+
+
+def _sum_pipeline(
+    mapper: EntityMapper[T, TId],
+    query: Mapping[str, Any],
+    plan: SumPlan,
+) -> list[dict[str, Any]]:
+    keys = {name: f"_id.group_{position}" for position, name in enumerate(plan.group_by)}
+    group: dict[str, Any] = {"_id": _group_id(mapper, plan.group_by)}
+    for position, name in enumerate(plan.sums):
+        keys[name] = f"sum_{position}"
+        group[keys[name]] = {"$sum": f"${_normalize_field(mapper, name)}"}
+    keys[ROW_COUNT] = ROW_COUNT
+    group[ROW_COUNT] = {"$sum": 1}
+
+    pipeline: list[dict[str, Any]] = [{"$match": query}] if query else []
+    pipeline.append({"$group": group})
+    if not plan.group_by:
+        return pipeline
+    direction = -1 if plan.sort_desc else 1
+    pipeline.append({"$sort": {keys[name]: direction for name in order_fields(plan)}})
+    if plan.offset:
+        pipeline.append({"$skip": plan.offset})
+    if plan.limit is not None:
+        pipeline.append({"$limit": plan.limit})
+    return pipeline
+
+
+def _sum_row(plan: SumPlan, doc: Mapping[str, Any]) -> dict[str, Any]:
+    group = doc.get("_id") or {}
+    return build_row(
+        plan,
+        [group.get(f"group_{position}") for position in range(len(plan.group_by))],
+        [doc.get(f"sum_{position}") for position in range(len(plan.sums))],
+        doc.get(ROW_COUNT),
+    )
+
+
 class MongoRepository(Repository[T, TId], Generic[T, TId]):
     def __init__(
         self,
@@ -355,3 +412,54 @@ class MongoRepository(Repository[T, TId], Generic[T, TId]):
         if query is None:
             return []
         return await self._col.distinct(normalized_field, query)
+
+    @override
+    async def sum_by_fields(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        sums: Sequence[str],
+        group_by: Sequence[str] = (),
+        offset: int = 0,
+        limit: Optional[int] = 50,
+        sort_by: str | None = None,
+        sort_desc: bool = False,
+    ) -> Sequence[dict[str, Any]]:
+        plan = plan_grouped_sums(
+            self._mapper.entity_type(),
+            sums=sums,
+            group_by=group_by,
+            offset=offset,
+            limit=limit,
+            sort_by=sort_by,
+            sort_desc=sort_desc,
+        )
+        await self._ensure_indexes()
+        query = _build_query(self._mapper, criteria or {})
+        if query is None or plan.limit == 0:
+            return empty_result(plan)
+        docs = await self._col.aggregate(_sum_pipeline(self._mapper, query, plan)).to_list(length=None)
+        rows = [_sum_row(plan, doc) for doc in docs]
+        if plan.group_by:
+            return rows
+        return page_rows(rows, plan) if rows else empty_result(plan)
+
+    @override
+    async def count_groups(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        group_by: Sequence[str],
+    ) -> int:
+        grouped = group_fields(self._mapper.entity_type(), group_by)
+        await self._ensure_indexes()
+        if not grouped:
+            return 1
+        query = _build_query(self._mapper, criteria or {})
+        if query is None:
+            return 0
+        pipeline: list[dict[str, Any]] = [{"$match": query}] if query else []
+        pipeline.append({"$group": {"_id": _group_id(self._mapper, grouped)}})
+        pipeline.append({"$count": ROW_COUNT})
+        docs = await self._col.aggregate(pipeline).to_list(length=None)
+        return int(docs[0][ROW_COUNT]) if docs else 0

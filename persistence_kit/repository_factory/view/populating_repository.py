@@ -7,6 +7,7 @@ from typing import Any, Callable, Generic, Hashable, Iterable, Mapping, Optional
 
 from persistence_kit.contracts.repository import Repository
 from persistence_kit.contracts.view_repository import ViewRepository
+from persistence_kit.repository.errors import QueryError
 from persistence_kit.repository.filter_ops import (
     is_logical_key,
     iter_criteria_groups,
@@ -82,6 +83,14 @@ def _collect_support_includes(criteria: Mapping[str, Any]) -> set[str]:
         if relation_path:
             required.add(relation_path)
     return required
+
+
+def _reject_relation_criteria(criteria: Mapping[str, Any]) -> None:
+    if criteria and _criteria_has_nested_fields(criteria):
+        raise QueryError(
+            "Grouped sums run in the database and cannot filter by a field of a relation: "
+            "filter by the ids of the related rows instead"
+        )
 
 
 def _merge_includes(include: Iterable[str], extra: Iterable[str]) -> list[str]:
@@ -163,6 +172,37 @@ class PopulatingRepository(ViewRepository[T, TId], Repository[T, TId], Generic[T
         criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]] | None = None,
     ) -> Sequence[Any]:
         return await self._inner.distinct_values(field, criteria)
+
+    async def sum_by_fields(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        sums: Sequence[str],
+        group_by: Sequence[str] = (),
+        offset: int = 0,
+        limit: Optional[int] = 50,
+        sort_by: str | None = None,
+        sort_desc: bool = False,
+    ) -> Sequence[dict[str, Any]]:
+        _reject_relation_criteria(criteria)
+        return await self._inner.sum_by_fields(
+            criteria,
+            sums=sums,
+            group_by=group_by,
+            offset=offset,
+            limit=limit,
+            sort_by=sort_by,
+            sort_desc=sort_desc,
+        )
+
+    async def count_groups(
+        self,
+        criteria: Mapping[str, Hashable | list[Hashable] | Mapping[str, Any]],
+        *,
+        group_by: Sequence[str],
+    ) -> int:
+        _reject_relation_criteria(criteria)
+        return await self._inner.count_groups(criteria, group_by=group_by)
 
     async def _list_all_entities(self) -> list[T]:
         all_items: list[T] = []
