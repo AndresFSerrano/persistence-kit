@@ -271,14 +271,14 @@ def test_get_repo_view_wraps_with_populating_repo(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_ensure_ready_calls_init_indexes_for_mongo(monkeypatch):
+async def test_ensure_ready_prepares_a_mongo_repository_through_its_one_time_check(monkeypatch):
     import persistence_kit.repository_factory.factory.repository_factory as rf
 
     class FakeMongoRepo:
         def __init__(self):
             self.called = False
 
-        async def init_indexes(self):
+        async def _ensure_indexes(self):
             self.called = True
 
     monkeypatch.setattr(rf, "MongoRepository", FakeMongoRepo)
