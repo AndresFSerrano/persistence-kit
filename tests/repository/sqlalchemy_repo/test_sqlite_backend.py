@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 
 from persistence_kit import Database
@@ -16,6 +16,7 @@ from persistence_kit.repository_factory.factory.repository_factory import (
     _repo_cached,
     get_repo,
     get_repo_view,
+    provide_repo,
 )
 from persistence_kit.repository_factory.registry.entity_registry import ENTITY_CONFIG
 
@@ -296,3 +297,23 @@ async def test_unsorted_pages_follow_the_id(sqlite_db, sort_desc):
     expected = [5, 4, 3, 2, 1] if sort_desc else [1, 2, 3, 4, 5]
     assert listed == expected
     assert filtered == expected
+
+
+@pytest.mark.asyncio
+async def test_provide_repo_prepares_the_table_only_the_first_time(sqlite_db):
+    executed: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        executed.append(statement)
+
+    event.listen(sqlite_db.sync_engine, "before_cursor_execute", record)
+    try:
+        first = await provide_repo("sqlite_team")()
+        prepared = len(executed)
+        second = await provide_repo("sqlite_team")()
+    finally:
+        event.remove(sqlite_db.sync_engine, "before_cursor_execute", record)
+
+    assert second is first
+    assert prepared > 0
+    assert executed[prepared:] == []

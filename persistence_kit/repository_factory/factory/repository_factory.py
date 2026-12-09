@@ -154,7 +154,7 @@ def get_repo_view(entity_key: str) -> ViewRepository[Any, UUID]:
 
 async def _ensure_ready(repo: Repository[Any, UUID]) -> Repository[Any, UUID]:
     if isinstance(repo, (MongoRepository, SqlAlchemyRepository)):
-        await repo.init_indexes()
+        await repo._ensure_indexes()
     return repo
 
 
