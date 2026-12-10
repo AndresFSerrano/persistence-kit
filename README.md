@@ -371,6 +371,42 @@ To check a type the detector does not know, add its signatures:
 `CONTENT_SIGNATURES["model/gltf-binary"] = (((0, b"glTF"),),)` from
 `persistence_kit.storage.content_types`.
 
+#### SVG
+
+An SVG is text that can carry code, so it has no signature to compare: with
+`verify_signature=True` and `image/svg+xml` in `allowed_content_types`, the kit
+reads it and keeps a clean copy, and that copy is what `read_upload`,
+`read_validated_upload` and `validate_upload` give back to be stored. Since 3.33.0.
+
+- It is read with the standard library's expat and nothing is ever fetched or
+  expanded. A `<!DOCTYPE>` with definitions inside, where entities, external
+  entities and billion-laughs bombs live, is refused with "El SVG trae definiciones
+  que no se aceptan; expórtalo de nuevo como SVG simple."; a plain one, like the
+  `PUBLIC "-//W3C//DTD SVG 1.1//EN"` line some editors write, is accepted and dropped.
+- The root has to be `<svg>` in the SVG namespace, and the file well-formed XML;
+  anything else is "El contenido del archivo no corresponde a su tipo (image/svg+xml).".
+- What stays is an allowlist: drawing elements (`g`, `defs`, `symbol`, `use`,
+  shapes, `text`, `tspan`, `textPath`, gradients, `stop`, `pattern`, `clipPath`,
+  `mask`, `marker`, `image`, `style`, `filter` and its `fe*` primitives, `title`,
+  `desc`) with their geometry and presentation attributes. Everything else goes
+  with its content: `script`, `foreignObject`, `iframe`, `embed`, `object`, `a`,
+  `metadata`, elements of other namespaces such as Inkscape's or Illustrator's,
+  comments and processing instructions. Every `on*` attribute goes too.
+- `href` and `xlink:href` stay only as a local `#id`, or, on `<image>`, as a
+  `data:image/png|jpeg|gif|webp;base64,` picture. `animate`, `set` and
+  `animateTransform` stay only when `attributeName` is a drawing attribute, never
+  `href` or `style`.
+- In `<style>` and in every attribute, `@import` is removed and any `url(...)` that
+  is not `url(#id)` becomes `none`. A stylesheet or attribute with CSS escapes
+  (`\`), `expression(`, `image-set(`, `behavior:` or `-moz-binding` is dropped whole.
+
+`sanitize_svg(data)` and `sanitize_css(css)` live in `persistence_kit.storage.svg`
+and raise `ContentRejectedError` with the reason. Other types can get a sanitizer
+the same way, `CONTENT_SANITIZERS["text/x-..."] = clean`, a function from bytes to
+the bytes to keep that raises `ContentRejectedError`; it also becomes the check
+`check_content` runs for that type. With `verify_signature=False` the SVG is kept
+as it came.
+
 `read_upload(file)` takes a FastAPI `UploadFile`, or anything with an async
 `read(size)` and a `content_type`, reads at most `max_bytes + 1` bytes, validates
 them and returns them. For bytes you already hold in memory, such as a file
@@ -418,16 +454,23 @@ redirects to a presigned URL on S3, which sends the type S3 stored. Pass
 Every response the kit's routes send, on disk, through the proxy, the S3 redirect
 and `serve_local_export`, carries `X-Content-Type-Options: nosniff`, so the browser
 never guesses another type. Images, PDF, audio and video are shown inline; any
-other type, HTML, SVG and the rest of XML included, goes out as
+other type, HTML and the rest of XML included, goes out as
 `Content-Disposition: attachment` with the key's file name, so it never renders on
 your API's origin. The type that decides it is the one sent, `media_type=` when you
 pass it. To show a file inline anyway, replace the header on the response you get
 back: `response.headers["Content-Disposition"] = "inline; ..."`.
 
+An SVG is shown inline since 3.33.0, inside a sandbox: on disk, through the proxy
+and from `serve_local_export` it also carries
+`Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox`,
+so opening it straight in the browser runs no script and loads nothing from
+outside, even if it was stored before it was cleaned.
+
 On S3, `upload` and `upload_file` store `Content-Disposition: attachment` in the
-object for those same types, so the presigned URL and CloudFront send it too.
-Objects uploaded before 3.29.0 keep their old headers. S3 cannot store `nosniff`
-in an object: add it with a CloudFront response headers policy.
+object for those same types, SVG included, so the presigned URL and CloudFront
+send it too. Objects uploaded before 3.29.0 keep their old headers. S3 cannot store
+`nosniff` or a Content-Security-Policy in an object: add them with a CloudFront
+response headers policy, or serve SVG with `redirect=False`.
 
 With `redirect=False` it reads the S3 object and sends it from your API instead of
 redirecting, with the same type rules and a 404 for a missing key. Use it when the
@@ -1084,7 +1127,7 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **1404 tests passing** (version 3.32.1). Async tests use
+Current baseline: **1472 tests passing** (version 3.33.0). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is

@@ -22,6 +22,8 @@ from persistence_kit.storage import (
 import persistence_kit.storage.factory as factory_mod
 import persistence_kit.storage.s3 as s3_mod
 
+SVG_POLICY = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox"
+
 
 @pytest.mark.asyncio
 async def test_serve_local_export_serves_file_with_valid_token(tmp_path):
@@ -209,7 +211,6 @@ async def test_serve_media_object_guesses_the_type_of_files_saved_before_types_w
     [
         "text/html",
         "text/html; charset=utf-8",
-        "image/svg+xml",
         "application/xhtml+xml",
         "text/xml",
         "Application/XML",
@@ -411,12 +412,29 @@ async def test_serve_media_object_without_redirect_sends_active_content_as_attac
     monkeypatch, reset_media_factory_caches
 ):
     storage = _s3_media_storage(
+        monkeypatch, {"signatures/abc/pagina.html": (b"<html/>", "text/html")}
+    )
+
+    response = await serve_media_object(storage, "abc/pagina.html", redirect=False)
+
+    assert response.headers["content-disposition"] == 'attachment; filename="pagina.html"'
+    assert "content-security-policy" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_serve_media_object_without_redirect_shows_an_svg_inside_a_sandbox(
+    monkeypatch, reset_media_factory_caches
+):
+    storage = _s3_media_storage(
         monkeypatch, {"signatures/abc/dibujo.svg": (b"<svg/>", "image/svg+xml")}
     )
 
     response = await serve_media_object(storage, "abc/dibujo.svg", redirect=False)
 
-    assert response.headers["content-disposition"] == 'attachment; filename="dibujo.svg"'
+    assert (response.body, response.media_type) == (b"<svg/>", "image/svg+xml")
+    assert "content-disposition" not in response.headers
+    assert response.headers["content-security-policy"] == SVG_POLICY
+    assert response.headers["x-content-type-options"] == "nosniff"
 
 
 @pytest.mark.asyncio
@@ -450,7 +468,6 @@ ATTACHMENT_TYPES = [
     "text/csv",
     "application/json",
     "application/javascript",
-    "image/svg+xml",
     "text/html",
 ]
 
@@ -482,6 +499,39 @@ async def test_local_files_of_any_other_type_go_out_as_attachments_with_nosniff(
     assert response.media_type == content_type
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["content-disposition"] == 'attachment; filename="archivo"'
+    assert "content-security-policy" not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["image/svg+xml", "Image/SVG+XML; charset=utf-8"])
+async def test_a_local_svg_is_shown_inline_inside_a_sandbox_that_runs_nothing(
+    tmp_path: Path, reset_media_factory_caches, content_type: str
+):
+    storage = _local_media(tmp_path)
+    await storage.upload("abc/logo.svg", b"<svg/>", content_type)
+
+    response = await serve_media_object(storage, "abc/logo.svg")
+
+    assert response.media_type == content_type
+    assert "content-disposition" not in response.headers
+    assert response.headers["content-security-policy"] == SVG_POLICY
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.asyncio
+async def test_the_sandbox_follows_the_type_sent(tmp_path: Path, reset_media_factory_caches):
+    storage = _local_media(tmp_path)
+    await storage.upload("abc/logo", b"<svg/>", "image/svg+xml")
+
+    as_svg = await serve_media_object(storage, "abc/logo", media_type="image/svg+xml")
+    as_png = await serve_media_object(storage, "abc/logo", media_type="image/png")
+    signed = await serve_local_media(
+        storage, "abc/logo", storage.object_storage.generate_download_token("abc/logo")
+    )
+
+    assert as_svg.headers["content-security-policy"] == SVG_POLICY
+    assert signed.headers["content-security-policy"] == SVG_POLICY
+    assert "content-security-policy" not in as_png.headers
 
 
 @pytest.mark.asyncio
@@ -539,6 +589,19 @@ async def test_local_exports_are_sent_with_nosniff(tmp_path: Path):
 
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["content-disposition"] == 'attachment; filename="report.csv"'
+    assert "content-security-policy" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_a_local_svg_export_carries_the_sandbox_too(tmp_path: Path):
+    settings = PersistenceKitSettings(local_export_storage_dir=str(tmp_path))
+    await get_export_storage(settings).upload("exports/test/grafico.svg", b"<svg/>", "image/svg+xml")
+
+    response = await _serve_export(settings, "exports/test/grafico.svg")
+
+    assert response.headers["content-disposition"] == 'attachment; filename="grafico.svg"'
+    assert response.headers["content-security-policy"] == SVG_POLICY
+    assert response.headers["x-content-type-options"] == "nosniff"
 
 
 class _FakePresigner:

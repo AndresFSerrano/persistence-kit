@@ -10,6 +10,7 @@ from persistence_kit.storage.content_types import (
     SignaturePart,
     check_content,
     normalize_content_type,
+    sanitize_content,
 )
 from persistence_kit.storage.contracts import (
     DEFAULT_CONTENT_TYPE,
@@ -17,6 +18,7 @@ from persistence_kit.storage.contracts import (
     UploadedFile,
     ValidatedUpload,
 )
+from persistence_kit.storage.errors import ContentRejectedError
 
 __all__ = [
     "CONTENT_SIGNATURES",
@@ -33,6 +35,7 @@ class MediaStorage:
         "image/png": "png",
         "image/webp": "webp",
         "image/gif": "gif",
+        "image/svg+xml": "svg",
         "application/pdf": "pdf",
         "video/mp4": "mp4",
         "text/vtt": "vtt",
@@ -88,7 +91,7 @@ class MediaStorage:
     def verify_signature(self) -> bool:
         return self._verify_signature
 
-    def validate_upload(self, data: bytes, content_type: str | None) -> None:
+    def validate_upload(self, data: bytes, content_type: str | None) -> bytes:
         from persistence_kit.api.exceptions import ValidationException
 
         content_type = normalize_content_type(content_type)
@@ -105,7 +108,11 @@ class MediaStorage:
                 f"El archivo excede el tamaño máximo permitido de {max_mb}MB."
             )
         if not self._verify_signature:
-            return
+            return data
+        try:
+            data = sanitize_content(data, content_type)
+        except ContentRejectedError as exc:
+            raise ValidationException(str(exc)) from exc
         result = check_content(data, content_type)
         if result is ContentCheck.UNVERIFIABLE:
             raise ValidationException(
@@ -115,12 +122,13 @@ class MediaStorage:
             raise ValidationException(
                 f"El contenido del archivo no corresponde a su tipo ({content_type})."
             )
+        return data
 
     async def read_validated_upload(self, upload: UploadedFile) -> ValidatedUpload:
         data = await upload.read(self._max_bytes + 1)
         content_type = normalize_content_type(upload.content_type)
-        self.validate_upload(data, content_type)
-        return ValidatedUpload(data=data, content_type=content_type)
+        kept = self.validate_upload(data, content_type)
+        return ValidatedUpload(data=kept, content_type=content_type)
 
     async def read_upload(self, upload: UploadedFile) -> bytes:
         validated = await self.read_validated_upload(upload)

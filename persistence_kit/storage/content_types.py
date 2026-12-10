@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import Enum
 
 import filetype
 
+from persistence_kit.storage.errors import ContentRejectedError
+from persistence_kit.storage.svg import SVG_CONTENT_TYPE, sanitize_svg
+
 SignaturePart = tuple[int, bytes]
 Signature = tuple[SignaturePart, ...]
+ContentSanitizer = Callable[[bytes], bytes]
 
 GENERIC_BINARY = "application/octet-stream"
 OLE2_HEADER: Signature = ((0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),)
@@ -24,6 +29,12 @@ CONTENT_SIGNATURES: dict[str, tuple[Signature, ...]] = {
     "application/vnd.ms-outlook": (OLE2_HEADER,),
     "application/x-ole-storage": (OLE2_HEADER,),
 }
+
+CONTENT_SANITIZERS: dict[str, ContentSanitizer] = {
+    SVG_CONTENT_TYPE: sanitize_svg,
+}
+
+SANDBOXED_CONTENT_TYPES: frozenset[str] = frozenset({SVG_CONTENT_TYPE})
 
 CONTENT_ALIASES: dict[str, str] = {
     "image/jpg": "image/jpeg",
@@ -141,6 +152,17 @@ def is_inline_content(content_type: str | None) -> bool:
     return normalized in INLINE_CONTENT_TYPES or normalized.startswith(INLINE_CONTENT_FAMILIES)
 
 
+def is_sandboxed_content(content_type: str | None) -> bool:
+    return canonical_content_type(content_type) in SANDBOXED_CONTENT_TYPES
+
+
+def sanitize_content(data: bytes, content_type: str | None) -> bytes:
+    sanitizer = CONTENT_SANITIZERS.get(canonical_content_type(content_type))
+    if sanitizer is None:
+        return data
+    return sanitizer(data)
+
+
 def is_plain_text(data: bytes) -> bool:
     if b"\x00" in data:
         return False
@@ -189,6 +211,16 @@ def _signature_check(data: bytes, content_type: str) -> ContentCheck | None:
     return ContentCheck.MISMATCH
 
 
+def _sanitizer_check(data: bytes, content_type: str) -> ContentCheck | None:
+    if canonical_content_type(content_type) not in CONTENT_SANITIZERS:
+        return None
+    try:
+        sanitize_content(data, content_type)
+    except ContentRejectedError:
+        return ContentCheck.MISMATCH
+    return ContentCheck.MATCHES
+
+
 def _detector_check(data: bytes, content_type: str) -> ContentCheck | None:
     declared = canonical_content_type(content_type)
     if not is_detectable(declared):
@@ -199,14 +231,16 @@ def _detector_check(data: bytes, content_type: str) -> ContentCheck | None:
     return ContentCheck.MISMATCH
 
 
+CONTENT_CHECKS = (_signature_check, _sanitizer_check, _detector_check)
+
+
 def check_content(data: bytes, content_type: str | None) -> ContentCheck:
     normalized = normalize_content_type(content_type)
     text = is_text_type(normalized)
     if text and not is_plain_text(data):
         return ContentCheck.MISMATCH
-    result = _signature_check(data, normalized)
-    if result is None:
-        result = _detector_check(data, normalized)
-    if result is not None:
-        return result
+    for check in CONTENT_CHECKS:
+        result = check(data, normalized)
+        if result is not None:
+            return result
     return ContentCheck.MATCHES if text else ContentCheck.UNVERIFIABLE

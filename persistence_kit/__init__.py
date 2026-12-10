@@ -22,6 +22,7 @@ from .settings.parsers import split_csv_list
 from .settings.repo_settings import RepoSettings
 from .storage import (
     EXPORT_STORAGE_BUILDERS,
+    ContentRejectedError,
     ExportStorage,
     ExportStorageBuilder,
     ObjectStorage,
@@ -375,6 +376,7 @@ __all__ = [
     "StoragePathError",
     "StorageUploadError",
     "StoragePresignError",
+    "ContentRejectedError",
     "ExportStorage",
     "ExportStorageBuilder",
     "EXPORT_STORAGE_BUILDERS",
