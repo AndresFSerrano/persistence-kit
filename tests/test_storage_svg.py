@@ -309,6 +309,7 @@ def test_an_empty_svg_stays_an_empty_svg():
         ("@import 'x.css'", ""),
         (".a{fill:red", ".a{fill:red"),
         (".a{fill:u\\72l(x)}", None),
+        (".a{fill:red}</style><script>alert(1)</script>", None),
         ("@imp@import x;ort 'y.css';", None),
         (".a{fill:url(#g", None),
         (".a{fill:red}/* sin cerrar url(http://x.test)", ".a{fill:red}"),

@@ -270,7 +270,7 @@ EMBEDDING_ELEMENTS = frozenset({"image"})
 
 LOCAL_REFERENCE = re.compile(r"#[\w.:-]+")
 EMBEDDED_IMAGE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]*", re.IGNORECASE)
-UNSAFE_CSS = re.compile(r"\\|expression\s*\(|image-set\s*\(|-moz-binding|behavior\s*:", re.IGNORECASE)
+UNSAFE_CSS = re.compile(r"<|\\|expression\s*\(|image-set\s*\(|-moz-binding|behavior\s*:", re.IGNORECASE)
 CSS_COMMENT = re.compile(r"/\*.*?(?:\*/|\Z)", re.DOTALL)
 CSS_IMPORT = re.compile(r"@import\b[^;]*;?", re.IGNORECASE)
 CSS_URL = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE | re.DOTALL)
