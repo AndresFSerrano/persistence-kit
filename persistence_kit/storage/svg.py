@@ -16,7 +16,7 @@ ROOT_NAMESPACES = f' xmlns="{SVG_NAMESPACE}" xmlns:xlink="{XLINK_NAMESPACE}"'
 ATTRIBUTE_PREFIXES = {"": "", XLINK_NAMESPACE: "xlink:", XML_NAMESPACE: "xml:"}
 
 NOT_AN_SVG = "El contenido del archivo no corresponde a su tipo (image/svg+xml)."
-DEFINITIONS_REFUSED = "El SVG trae definiciones que no se aceptan; expórtalo de nuevo como SVG simple."
+DEFINITIONS_REFUSED = "SVG con definiciones no admitidas; solo se admite SVG simple."
 
 SVG_ELEMENTS = frozenset(
     {
