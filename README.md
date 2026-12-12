@@ -380,8 +380,8 @@ reads it and keeps a clean copy, and that copy is what `read_upload`,
 
 - It is read with the standard library's expat and nothing is ever fetched or
   expanded. A `<!DOCTYPE>` with definitions inside, where entities, external
-  entities and billion-laughs bombs live, is refused with "El SVG trae definiciones
-  que no se aceptan; expórtalo de nuevo como SVG simple."; a plain one, like the
+  entities and billion-laughs bombs live, is refused with "SVG con definiciones no
+  admitidas; solo se admite SVG simple."; a plain one, like the
   `PUBLIC "-//W3C//DTD SVG 1.1//EN"` line some editors write, is accepted and dropped.
 - The root has to be `<svg>` in the SVG namespace, and the file well-formed XML;
   anything else is "El contenido del archivo no corresponde a su tipo (image/svg+xml).".
@@ -1127,7 +1127,7 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **1472 tests passing** (version 3.33.0). Async tests use
+Current baseline: **1487 tests passing** (version 3.33.0). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is

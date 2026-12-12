@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pytest
@@ -313,10 +314,35 @@ def test_an_empty_svg_stays_an_empty_svg():
         ("@imp@import x;ort 'y.css';", None),
         (".a{fill:url(#g", None),
         (".a{fill:red}/* sin cerrar url(http://x.test)", ".a{fill:red}"),
+        ('.a{fill:url("a)b")}', ".a{fill:none}"),
+        ('.a{fill:url("#g)}', None),
+        ('.a{background:image-/**/set("http://x.test/a.png" 1x)}', None),
+        ('.a{background:image-@import x;set("http://x.test/a.png" 1x)}', None),
+        (".a{width:expr/**/ession(alert(1))}", None),
+        (".a{beha/**/vior:none}", None),
     ],
 )
 def test_sanitize_css_keeps_only_local_urls(css: str, cleaned: str | None):
     assert sanitize_css(css) == cleaned
+
+
+@pytest.mark.parametrize(
+    "css",
+    [
+        "url(" + " " * 4_000,
+        "url('a" + " " * 200_000 + "x",
+        "url(" * 50_000,
+        "url('" * 50_000,
+        "/*" * 100_000,
+        "@import" * 30_000,
+        "expression " * 20_000,
+    ],
+    ids=["spaces", "quoted spaces", "urls", "quoted urls", "comments", "imports", "expressions"],
+)
+def test_sanitize_css_takes_the_same_time_per_character_whatever_the_css(css: str):
+    start = time.perf_counter()
+    sanitize_css(css)
+    assert time.perf_counter() - start < 1
 
 
 @pytest.mark.asyncio

@@ -273,9 +273,9 @@ EMBEDDED_IMAGE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9
 UNSAFE_CSS = re.compile(r"<|\\|expression\s*\(|image-set\s*\(|-moz-binding|behavior\s*:", re.IGNORECASE)
 CSS_COMMENT = re.compile(r"/\*.*?(?:\*/|\Z)", re.DOTALL)
 CSS_IMPORT = re.compile(r"@import\b[^;]*;?", re.IGNORECASE)
-CSS_URL = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE | re.DOTALL)
 CSS_URL_OPENING = re.compile(r"url\(", re.IGNORECASE)
-CSS_LOCAL_URL = re.compile(r"url\(#[\w.:-]+\)")
+CSS_SPACES = re.compile(r"\s*")
+CSS_QUOTES = ("'", '"')
 NO_URL = "none"
 
 
@@ -286,16 +286,42 @@ def sanitize_svg(data: bytes) -> bytes:
 def sanitize_css(css: str) -> str | None:
     if UNSAFE_CSS.search(css):
         return None
-    cleaned = CSS_URL.sub(_local_url_only, CSS_IMPORT.sub("", CSS_COMMENT.sub("", css)))
-    if CSS_IMPORT.search(cleaned):
-        return None
-    if len(CSS_URL_OPENING.findall(cleaned)) != len(CSS_LOCAL_URL.findall(cleaned)):
+    cleaned = _with_local_urls_only(CSS_IMPORT.sub("", CSS_COMMENT.sub("", css)))
+    if cleaned is None or CSS_IMPORT.search(cleaned) or UNSAFE_CSS.search(cleaned):
         return None
     return cleaned
 
 
-def _local_url_only(found: re.Match[str]) -> str:
-    reference = found.group(2)
+def _with_local_urls_only(css: str) -> str | None:
+    kept: list[str] = []
+    done = 0
+    for opening in CSS_URL_OPENING.finditer(css):
+        if opening.start() < done:
+            continue
+        closing = _url_closing(css, opening.end())
+        if closing < 0:
+            return None
+        kept.append(css[done : opening.start()])
+        kept.append(_local_url(css[opening.end() : closing]))
+        done = closing + 1
+    kept.append(css[done:])
+    return "".join(kept)
+
+
+def _url_closing(css: str, start: int) -> int:
+    content = CSS_SPACES.match(css, start).end()
+    if not css.startswith(CSS_QUOTES, content):
+        return css.find(")", content)
+    end_of_quotes = css.find(css[content], content + 1)
+    if end_of_quotes < 0:
+        return -1
+    return css.find(")", end_of_quotes)
+
+
+def _local_url(content: str) -> str:
+    reference = content.strip()
+    if reference.startswith(CSS_QUOTES) and reference.endswith(reference[0]):
+        reference = reference[1:-1]
     if LOCAL_REFERENCE.fullmatch(reference):
         return f"url({reference})"
     return NO_URL
