@@ -19,6 +19,7 @@ from persistence_kit.storage.contracts import (
     ValidatedUpload,
 )
 from persistence_kit.storage.errors import ContentRejectedError
+from persistence_kit.storage.metadata import remove_metadata
 
 __all__ = [
     "CONTENT_SIGNATURES",
@@ -56,6 +57,7 @@ class MediaStorage:
         allowed_content_types: Iterable[str] | None = None,
         max_bytes: int | None = None,
         verify_signature: bool = False,
+        strip_metadata: bool = False,
     ) -> None:
         self._storage = storage
         self._public_base_url = (public_base_url or "").rstrip("/")
@@ -70,6 +72,7 @@ class MediaStorage:
         )
         self._max_bytes = max_bytes if max_bytes is not None else self.DEFAULT_MAX_BYTES
         self._verify_signature = verify_signature
+        self._strip_metadata = strip_metadata
 
     @property
     def url_prefix(self) -> str:
@@ -91,6 +94,10 @@ class MediaStorage:
     def verify_signature(self) -> bool:
         return self._verify_signature
 
+    @property
+    def strip_metadata(self) -> bool:
+        return self._strip_metadata
+
     def validate_upload(self, data: bytes, content_type: str | None) -> bytes:
         from persistence_kit.api.exceptions import ValidationException
 
@@ -107,12 +114,17 @@ class MediaStorage:
             raise ValidationException(
                 f"El archivo excede el tamaño máximo permitido de {max_mb}MB."
             )
-        if not self._verify_signature:
-            return data
         try:
-            data = sanitize_content(data, content_type)
+            if self._verify_signature:
+                data = self._checked_content(data, content_type)
+            return remove_metadata(data, content_type) if self._strip_metadata else data
         except ContentRejectedError as exc:
             raise ValidationException(str(exc)) from exc
+
+    def _checked_content(self, data: bytes, content_type: str) -> bytes:
+        from persistence_kit.api.exceptions import ValidationException
+
+        data = sanitize_content(data, content_type)
         result = check_content(data, content_type)
         if result is ContentCheck.UNVERIFIABLE:
             raise ValidationException(

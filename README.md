@@ -407,6 +407,38 @@ the bytes to keep that raises `ContentRejectedError`; it also becomes the check
 `check_content` runs for that type. With `verify_signature=False` the SVG is kept
 as it came.
 
+#### Location and device data
+
+A photo taken with a phone carries where and when it was taken and with which
+device. `strip_metadata=True` gives back the file without that, in `read_upload`,
+`read_validated_upload` and `validate_upload`. It is off by default, and it works
+with or without `verify_signature`. Since 3.34.0.
+
+```python
+photos = build_media_storage(
+    settings,
+    namespace="photos",
+    url_prefix="/media/photos",
+    verify_signature=True,
+    strip_metadata=True,
+)
+```
+
+- JPEG, PNG and WebP lose EXIF, XMP, IPTC, comments, text chunks and whatever comes
+  after the picture, such as the clip of a motion photo. The pixels are not encoded
+  again, the color profile stays, and so does the orientation when the photo is
+  turned, so it looks the same.
+- MP4 and QuickTime lose their `udta`, `meta` and `uuid` boxes, which turn into empty
+  space of the same size, so the sound and the picture stay where they were. A track
+  that records the position second by second, as action cameras and drones do, stays.
+- Any other type, GIF, HEIC and PDF included, is kept as it came.
+- A file that cannot be read to its end is refused with "El archivo está dañado o
+  incompleto.".
+
+`remove_metadata(data, content_type)` in `persistence_kit.storage.metadata` does the
+same for bytes you already stored. Add a cleaner for another type with
+`METADATA_CLEANERS["image/..."] = clean`, a function from bytes to the bytes to keep.
+
 `read_upload(file)` takes a FastAPI `UploadFile`, or anything with an async
 `read(size)` and a `content_type`, reads at most `max_bytes + 1` bytes, validates
 them and returns them. For bytes you already hold in memory, such as a file
@@ -1127,7 +1159,7 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **1487 tests passing** (version 3.33.0). Async tests use
+Current baseline: **1547 tests passing** (version 3.34.0). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is
