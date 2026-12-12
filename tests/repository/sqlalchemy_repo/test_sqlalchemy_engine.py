@@ -1,4 +1,7 @@
+import pytest
+import sqlalchemy
 from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from persistence_kit.repository.sqlalchemy_repo.sqlalchemy_engine import get_engine
 
@@ -107,3 +110,38 @@ def test_sqlite_helpers_mirror_postgres_functions():
     assert _regexp_replace("a--b--c", "-+", " ", "g") == "a b c"
     assert _regexp_replace("a--b--c", "-+", " ", "") == "a b--c"
     assert _regexp_replace(None, "-", " ", "g") is None
+
+
+async def _ask(engine):
+    async with engine.connect() as connection:
+        return (await connection.execute(sqlalchemy.text("select 1"))).scalar_one()
+
+
+async def _drop_pooled_connection(engine):
+    async with engine.connect() as connection:
+        dropped = (await connection.get_raw_connection()).driver_connection
+    await dropped.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_engine_replaces_a_connection_the_server_dropped(monkeypatch, tmp_path):
+    import persistence_kit.repository.sqlalchemy_repo.sqlalchemy_engine as mod
+
+    create_async_engine = mod.create_async_engine
+
+    def engine_on_a_file(_url, **kwargs):
+        return create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'app.db'}", poolclass=AsyncAdaptedQueuePool, **kwargs
+        )
+
+    monkeypatch.setattr(mod, "RepoSettings", FakeSettingsWithDSN)
+    monkeypatch.setattr(mod, "create_async_engine", engine_on_a_file)
+    get_engine.cache_clear()
+    engine = get_engine()
+    try:
+        assert await _ask(engine) == 1
+        await _drop_pooled_connection(engine)
+        assert await _ask(engine) == 1
+    finally:
+        await engine.dispose()
+        get_engine.cache_clear()
