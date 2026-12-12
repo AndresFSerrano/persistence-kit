@@ -46,7 +46,7 @@ def get_engine(database: Database = Database.POSTGRES) -> AsyncEngine:
     url = s.postgres_dsn
     if not url:
         url = f"postgresql+asyncpg://{s.postgres_user}:{s.postgres_password}@{s.postgres_host}:{s.postgres_port}/{s.postgres_db}"
-    kwargs: dict = {"future": True}
+    kwargs: dict = {"future": True, "pool_pre_ping": True}
     if getattr(s, "postgres_ssl", False):
         kwargs["connect_args"] = {"ssl": "require"}
     return create_async_engine(url, **kwargs)
