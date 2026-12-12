@@ -13,7 +13,7 @@ from starlette.responses import Response
 
 from persistence_kit.api.exceptions import NotFoundException
 from persistence_kit.settings import PersistenceKitSettings
-from persistence_kit.storage.content_types import is_inline_content
+from persistence_kit.storage.content_types import is_inline_content, is_sandboxed_content
 from persistence_kit.storage.contracts import DEFAULT_CONTENT_TYPE
 from persistence_kit.storage.errors import StorageConfigError, StorageNotFoundError
 from persistence_kit.storage.factory import get_export_storage
@@ -22,6 +22,8 @@ from persistence_kit.storage.media import MediaStorage
 
 SettingsProvider = Callable[[], PersistenceKitSettings]
 NOSNIFF_HEADERS = {"X-Content-Type-Options": "nosniff"}
+SANDBOX_POLICY = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox"
+SANDBOXED_HEADERS = {**NOSNIFF_HEADERS, "Content-Security-Policy": SANDBOX_POLICY}
 CurrentUserDependency = Callable[..., Any]
 ExportDownloadAuthorizer = Callable[[str, Any], None | Awaitable[None]]
 
@@ -89,11 +91,12 @@ async def serve_local_export(
             detail="Archivo de exportacion no encontrado.",
         )
 
+    media_type = await _export_media_type(storage, key, file_path)
     return FileResponse(
         path=file_path,
         filename=file_path.name,
-        media_type=await _export_media_type(storage, key, file_path),
-        headers=NOSNIFF_HEADERS,
+        media_type=media_type,
+        headers=_media_headers(media_type),
     )
 
 
@@ -147,7 +150,8 @@ async def serve_media_object(
     lo lee y lo entrega desde la API, para un front que lo pide con `fetch` y no deja
     conectarse a otros orígenes (`connect-src 'self'`). Siempre manda
     `X-Content-Type-Options: nosniff`, y todo lo que no sea imagen, PDF, audio o video
-    sale como adjunto.
+    sale como adjunto. El SVG se muestra con una `Content-Security-Policy` que no deja
+    correr código ni cargar nada de afuera.
     """
     backend = storage.object_storage
     if isinstance(backend, LocalObjectStorage):
@@ -194,20 +198,31 @@ async def _proxied_response(
         content_type = media_type or await storage.object_storage.content_type_of(key)
     except StorageNotFoundError as exc:
         raise NotFoundException(detail="Archivo no encontrado.") from exc
-    headers = dict(NOSNIFF_HEADERS)
-    if not is_inline_content(content_type):
+    headers = _media_headers(content_type)
+    if not _is_shown_inline(content_type):
         headers["Content-Disposition"] = _attachment(Path(key).name)
     return Response(content=data, media_type=content_type, headers=headers)
 
 
+def _media_headers(content_type: str) -> dict[str, str]:
+    if is_sandboxed_content(content_type):
+        return dict(SANDBOXED_HEADERS)
+    return dict(NOSNIFF_HEADERS)
+
+
+def _is_shown_inline(content_type: str) -> bool:
+    return is_inline_content(content_type) or is_sandboxed_content(content_type)
+
+
 def _file_response(file_path: Path, content_type: str) -> FileResponse:
-    if is_inline_content(content_type):
-        return FileResponse(path=file_path, media_type=content_type, headers=NOSNIFF_HEADERS)
+    headers = _media_headers(content_type)
+    if _is_shown_inline(content_type):
+        return FileResponse(path=file_path, media_type=content_type, headers=headers)
     return FileResponse(
         path=file_path,
         media_type=content_type,
         filename=file_path.name,
-        headers=NOSNIFF_HEADERS,
+        headers=headers,
     )
 
 

@@ -1,5 +1,6 @@
 from persistence_kit.storage.contracts import BytesUpload, ObjectStorage, UrlSigner, ValidatedUpload
 from persistence_kit.storage.errors import (
+    ContentRejectedError,
     StorageConfigError,
     StorageError,
     StorageNotFoundError,
@@ -41,6 +42,7 @@ __all__ = [
     "StoragePathError",
     "StorageUploadError",
     "StoragePresignError",
+    "ContentRejectedError",
     "LocalObjectStorage",
     "LocalExportStorageProvider",
     "S3ObjectStorage",

@@ -20,3 +20,7 @@ class StorageUploadError(StorageError):
 
 class StoragePresignError(StorageError):
     """Raised when a presigned URL cannot be generated."""
+
+
+class ContentRejectedError(StorageError, ValueError):
+    """Raised when uploaded content cannot be kept as the type it declares."""
