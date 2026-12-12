@@ -168,6 +168,7 @@ def build_media_storage(
     allowed_content_types=None,
     max_bytes: int | None = None,
     verify_signature: bool = False,
+    strip_metadata: bool = False,
 ):
     from persistence_kit.storage.media import MediaStorage
 
@@ -179,4 +180,5 @@ def build_media_storage(
         allowed_content_types=allowed_content_types,
         max_bytes=max_bytes,
         verify_signature=verify_signature,
+        strip_metadata=strip_metadata,
     )
