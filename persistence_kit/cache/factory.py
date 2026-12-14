@@ -4,6 +4,7 @@ from functools import lru_cache
 
 from persistence_kit.cache.contracts import Cache
 from persistence_kit.settings.cache_settings import CacheBackend, CacheSettings
+from persistence_kit.settings.read_once import read_once
 
 
 @lru_cache
@@ -56,7 +57,7 @@ def get_cache(name: str = "default") -> Cache:
     Si ``CACHE_NAMESPACE`` esta seteado, todas las claves se prefijan con el, para
     aislar apps que comparten un mismo cache (p. ej. una tabla DynamoDB comun).
     """
-    settings = CacheSettings()
+    settings = read_once(CacheSettings, "CACHE_BACKEND", "CACHE_NAMESPACE")
     cache = _cache_cached(name, settings.cache_backend)
     if settings.cache_namespace:
         from persistence_kit.cache.namespaced import NamespacedCache

@@ -9,6 +9,7 @@ from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from persistence_kit.contracts.repository import Repository
 from persistence_kit.contracts.view_repository import ViewRepository
 from persistence_kit.settings.constants import Database
+from persistence_kit.settings.read_once import read_once
 from persistence_kit.settings.repo_settings import RepoSettings
 from persistence_kit.repository.memory_repo.memory_repo import MemoryRepository
 from persistence_kit.repository.mongo_repo.mongo_mapper import DataclassMapper
@@ -141,7 +142,7 @@ def _repo_cached(entity_key: str, resolved: Database) -> Repository[Any, UUID]:
 
 def get_repo(entity_key: str) -> Repository[Any, UUID]:
     _init_registry()
-    settings = RepoSettings()
+    settings = read_once(RepoSettings, "REPO_DATABASE")
     config = get_entity_config(entity_key)
     backend = _normalize_database(config.get("database"), settings.repo_database)
     return _repo_cached(entity_key, backend)
