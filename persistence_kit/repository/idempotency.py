@@ -13,6 +13,7 @@ from persistence_kit.repository.errors import RepeatedActionError, TransactionNo
 from persistence_kit.repository.sqlalchemy_repo.sqlalchemy_engine import get_engine
 from persistence_kit.repository.transaction_context import RowLocks, Transaction
 from persistence_kit.settings.constants import Database
+from persistence_kit.settings.read_once import read_once
 from persistence_kit.settings.repo_settings import RepoSettings
 
 KEYS_TABLE = Table(
@@ -74,7 +75,7 @@ _sql_keys = SqlKeys()
 
 
 async def claim_key(tx: Transaction, key: str) -> None:
-    database = RepoSettings().repo_database
+    database = read_once(RepoSettings, "REPO_DATABASE").repo_database
     if database is Database.MEMORY:
         await _memory_keys.claim(tx, key)
         return

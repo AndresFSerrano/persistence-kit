@@ -1003,6 +1003,11 @@ encrypted envelopes on its own, and every deploy would reset them. `dev` and
 
 ### Environment variables
 
+`get_repo`, `get_cache` and `transaction(idempotency_key=...)` build their settings the
+first time and keep them, so asking for a repository on every request costs nothing.
+They are built again only when `REPO_DATABASE`, `CACHE_BACKEND` or `CACHE_NAMESPACE`
+changes in the environment.
+
 | Variable | Meaning |
 | --- | --- |
 | `STAGE` | `local` (default), `dev` or `production`. `production` refuses `CACHE_BACKEND=memory` and `AUTH_RATE_LIMIT_ENABLED=false` |
