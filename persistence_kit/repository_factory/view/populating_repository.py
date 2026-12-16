@@ -144,6 +144,15 @@ class PopulatingRepository(ViewRepository[T, TId], Repository[T, TId], Generic[T
     async def delete(self, entity_id: TId) -> None:
         await self._inner.delete(entity_id)
 
+    async def add_many(self, entities: Sequence[T]) -> None:
+        await self._inner.add_many(entities)
+
+    async def update_many(self, entities: Sequence[T]) -> None:
+        await self._inner.update_many(entities)
+
+    async def delete_many(self, entity_ids: Sequence[TId]) -> None:
+        await self._inner.delete_many(entity_ids)
+
     async def get_by_index(self, index: str, value: Hashable) -> Optional[T]:
         return await self._inner.get_by_index(index, value)
 

@@ -7,6 +7,7 @@ import filetype
 
 from persistence_kit.storage.errors import ContentRejectedError
 from persistence_kit.storage.svg import SVG_CONTENT_TYPE, sanitize_svg
+from persistence_kit.utils.text import decode_text
 
 SignaturePart = tuple[int, bytes]
 Signature = tuple[SignaturePart, ...]
@@ -111,6 +112,7 @@ TEXT_CONTENT_TYPES: frozenset[str] = frozenset(
     }
 )
 TEXT_SUFFIXES = ("+json", "+xml")
+SPREADSHEET_TEXT_TYPES: frozenset[str] = frozenset({"text/csv", "application/csv"})
 
 
 class ContentCheck(str, Enum):
@@ -171,6 +173,12 @@ def is_plain_text(data: bytes) -> bool:
     except UnicodeDecodeError:
         return False
     return True
+
+
+def _is_text_of(data: bytes, content_type: str) -> bool:
+    if content_type in SPREADSHEET_TEXT_TYPES:
+        return decode_text(data) is not None
+    return is_plain_text(data)
 
 
 def detect_content_type(data: bytes) -> str | None:
@@ -237,7 +245,7 @@ CONTENT_CHECKS = (_signature_check, _sanitizer_check, _detector_check)
 def check_content(data: bytes, content_type: str | None) -> ContentCheck:
     normalized = normalize_content_type(content_type)
     text = is_text_type(normalized)
-    if text and not is_plain_text(data):
+    if text and not _is_text_of(data, normalized):
         return ContentCheck.MISMATCH
     for check in CONTENT_CHECKS:
         result = check(data, normalized)
