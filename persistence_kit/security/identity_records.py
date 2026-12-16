@@ -6,6 +6,8 @@ from persistence_kit.repository_factory.registry.entity_registry import ENTITY_C
 IDENTITY_USER_KEY = "identity_user"
 IDENTITY_REFRESH_TOKEN_KEY = "identity_refresh_token"
 IDENTITY_RESET_CODE_KEY = "identity_reset_code"
+IDENTITY_SECOND_FACTOR_KEY = "identity_second_factor"
+IDENTITY_TRUSTED_DEVICE_KEY = "identity_trusted_device"
 
 
 @dataclass(slots=True)
@@ -47,6 +49,25 @@ class IdentityResetCode:
     id: UUID = field(default_factory=uuid4)
 
 
+@dataclass(slots=True)
+class IdentitySecondFactor:
+    username: str
+    sealed_secret: str
+    enrolled_at: float
+    recovery_digests: str = ""
+    last_step: int = -1
+    id: UUID = field(default_factory=uuid4)
+
+
+@dataclass(slots=True)
+class IdentityTrustedDevice:
+    username: str
+    token_digest: str
+    created_at: float
+    expires_at: float
+    id: UUID = field(default_factory=uuid4)
+
+
 def register_identity_entities() -> None:
     register_entity(
         IDENTITY_USER_KEY,
@@ -73,6 +94,31 @@ def register_identity_entities() -> None:
             "indexes": {"by_username": ["username"]},
         },
     )
+
+
+def register_second_factor_entities() -> None:
+    register_entity(
+        IDENTITY_SECOND_FACTOR_KEY,
+        {
+            "entity": IdentitySecondFactor,
+            "collection": "identity_second_factors",
+            "unique": {"username": "username"},
+        },
+    )
+    register_entity(
+        IDENTITY_TRUSTED_DEVICE_KEY,
+        {
+            "entity": IdentityTrustedDevice,
+            "collection": "identity_trusted_devices",
+            "unique": {"token_digest": "token_digest"},
+            "indexes": {"by_username": ["username"]},
+        },
+    )
+
+
+def ensure_second_factor_entities_registered() -> None:
+    if not all(key in ENTITY_CONFIG for key in (IDENTITY_SECOND_FACTOR_KEY, IDENTITY_TRUSTED_DEVICE_KEY)):
+        register_second_factor_entities()
 
 
 def ensure_identity_entities_registered() -> None:

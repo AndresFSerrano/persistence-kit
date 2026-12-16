@@ -360,7 +360,7 @@ class RepositoryIdentityProvider(IdentityProvider):
                 user.roles = _joined_roles(kept)
                 await self._users.update(user)
 
-    async def authenticate_user(self, *, email: str, password: str) -> LoginResult:
+    async def _check_credentials(self, *, email: str, password: str) -> IdentityUser:
         user = await self._user(email)
         if user is None:
             await self._verify(password, await self._decoy())
@@ -389,6 +389,9 @@ class RepositoryIdentityProvider(IdentityProvider):
         if needs_rehash(user.password_hash, self._cost):
             user.password_hash = await self._hash(password)
         await self._users.update(user)
+        return user
+
+    async def _open_session(self, user: IdentityUser) -> LoginResult:
         await self._prune(user.username)
         access, identity, refresh, _ = await self._issue(user, uuid4().hex)
         return LoginResult(
@@ -398,6 +401,9 @@ class RepositoryIdentityProvider(IdentityProvider):
             expires_in=self._access_ttl,
             token_type="Bearer",
         )
+
+    async def authenticate_user(self, *, email: str, password: str) -> LoginResult:
+        return await self._open_session(await self._check_credentials(email=email, password=password))
 
     async def refresh_tokens(self, *, refresh_token: str, login: str | None = None) -> RefreshTokensResult:
         payload = self._decode(refresh_token, REFRESH)

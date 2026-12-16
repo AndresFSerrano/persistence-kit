@@ -1,7 +1,8 @@
 from enum import Enum
+from typing import Annotated
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import SettingsConfigDict
+from pydantic_settings import NoDecode, SettingsConfigDict
 
 from persistence_kit.settings.cache_settings import CacheBackend, CacheSettings
 from persistence_kit.settings.repo_settings import RepoSettings
@@ -39,6 +40,7 @@ LOCAL_DEFAULT_JOB_SERVICE_API_KEY = "local-job-service-dev-key-32-bytes"
 DEFAULT_MEMORY_JWT_SECRET = "memory-local-secret-not-for-production-12345"
 DEFAULT_MEMORY_JWT_ISSUER = "memory-sandbox"
 DEFAULT_MEMORY_JWT_TTL_SECONDS = 3600
+MIN_SECOND_FACTOR_SECRET_LENGTH = 32
 
 
 class PersistenceKitSettings(RepoSettings):
@@ -74,6 +76,12 @@ class PersistenceKitSettings(RepoSettings):
     identity_password_min_length: int = Field(default=10, ge=1)
     identity_mail_reset_enabled: bool = False
     identity_session_cache_seconds: float = Field(default=5.0, ge=0)
+    identity_second_factor_enabled: bool = False
+    identity_second_factor_secret: str | None = None
+    identity_second_factor_issuer: str = Field(default="persistence-kit", min_length=1)
+    identity_second_factor_challenge_seconds: int = Field(default=600, gt=0)
+    identity_trusted_device_seconds: int = Field(default=2_592_000, ge=0)
+    identity_trusted_device_excluded_roles: Annotated[tuple[str, ...], NoDecode] = ()
 
     # Export Storage
     export_storage_provider: ExportStorageProvider = ExportStorageProvider.LOCAL
@@ -158,6 +166,19 @@ class PersistenceKitSettings(RepoSettings):
         return self
 
     @model_validator(mode="after")
+    def require_second_factor_secret(self) -> "PersistenceKitSettings":
+        if not self.identity_second_factor_enabled:
+            return self
+        if self.auth_provider is not AuthProvider.REPOSITORY:
+            raise ValueError("IDENTITY_SECOND_FACTOR_ENABLED needs AUTH_PROVIDER=repository.")
+        if len(self.identity_second_factor_secret or "") < MIN_SECOND_FACTOR_SECRET_LENGTH:
+            raise ValueError(
+                "IDENTITY_SECOND_FACTOR_SECRET needs at least "
+                f"{MIN_SECOND_FACTOR_SECRET_LENGTH} characters when the second factor is enabled."
+            )
+        return self
+
+    @model_validator(mode="after")
     def require_shared_rate_limit_in_production(self) -> "PersistenceKitSettings":
         if self.stage != DeploymentStage.PRODUCTION:
             return self
@@ -173,8 +194,8 @@ class PersistenceKitSettings(RepoSettings):
             )
         return self
 
-    @field_validator("memory_seed_role_codes", mode="before")
-    def split_memory_seed_role_codes(cls, value):
+    @field_validator("memory_seed_role_codes", "identity_trusted_device_excluded_roles", mode="before")
+    def split_role_codes(cls, value):
         if value is None:
             return ()
         if isinstance(value, str):

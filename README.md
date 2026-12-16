@@ -624,6 +624,9 @@ looked up by user and by session.
   `IDENTITY_LOCKOUT_SECONDS` (900), even with the right password. A good login
   clears the count. It is stored on the user, so it holds across replicas and
   restarts; the [login lockout](#login-lockout) by address can sit in front of it.
+  Only an account that exists can answer `ACCOUNT_LOCKED`, so an app that must not
+  reveal which emails are registered uses the login lockout, which counts known and
+  unknown emails alike, and sets `IDENTITY_LOCKOUT_ATTEMPTS=0`.
 - **Change and reset:** `change_password(access_token=..., current_password=...,
   new_password=...)` is now part of `IdentityProvider` (Cognito and memory implement
   it too). An administrator's `reset_user_password(username=...)` returns a one-time
@@ -635,6 +638,62 @@ looked up by user and by session.
   answer is the same whether the user exists or not.
 - **New users** start disabled, as with the other providers. The username is the
   email in lower case. Passwords need `IDENTITY_PASSWORD_MIN_LENGTH` characters (10).
+
+### Second factor with an authenticator app
+
+`IDENTITY_SECOND_FACTOR_ENABLED=true` makes the `repository` provider ask every user for a
+TOTP code (RFC 6238, six digits, 30 seconds) after the password. It works with any
+authenticator app, sends nothing and costs nothing. `get_identity_provider(settings)`
+returns a `SecondFactorIdentityProvider`, which also implements `SecondFactorProvider`.
+
+```python
+from persistence_kit.security import SecondFactorStep, get_second_factor_provider
+
+identity = get_second_factor_provider(settings)
+start = await identity.start_login(email=email, password=password, device_token=device_cookie)
+if start.login is not None:
+    return start.login
+
+if start.challenge.step is SecondFactorStep.ENROLL:
+    enrollment = await identity.start_enrollment(challenge_token=start.challenge.token)
+    done = await identity.confirm_enrollment(challenge_token=start.challenge.token, code=code)
+else:
+    done = await identity.complete_login(
+        challenge_token=start.challenge.token, code=code, trust_device=True
+    )
+```
+
+- **No session without the code:** `start_login` gives a challenge, a signed token that
+  only serves to enroll or to verify, for `IDENTITY_SECOND_FACTOR_CHALLENGE_SECONDS` (600).
+  It dies with a password change. `authenticate_user` answers 403
+  `SECOND_FACTOR_REQUIRED`, so a forgotten call site cannot skip the second step.
+- **Enrollment:** the first login asks for it. `uri` is the `otpauth://` address to draw as
+  a QR and `secret` the same key to type by hand. Nothing is stored until a code confirms it.
+- **Recovery codes:** `confirm_enrollment` returns ten, once. Each opens one session in
+  place of the app. `renew_recovery_codes(username=..., code=...)` replaces them and asks for
+  a code of the app.
+- **Trusted devices:** with `trust_device=True` the answer brings a `device_token` for a
+  cookie; `start_login` with it skips the code, never the password, for
+  `IDENTITY_TRUSTED_DEVICE_SECONDS` (30 days). Use one cookie per user. A role listed in
+  `IDENTITY_TRUSTED_DEVICE_EXCLUDED_ROLES` always gives the code. A password change or reset
+  forgets the devices; `change_own_password(...)` keeps the one in use and returns the new
+  session, because the old ones are closed.
+- **Abuse:** five wrong codes lock the second step for 15 minutes, counted before the code
+  is checked, and each code opens a single session. The counts live in
+  `get_cache("second-factor")`, so `CACHE_BACKEND` decides whether every replica shares them.
+- **New phone:** `release_second_factor(username=..., code=...)` is for the user: it takes a code
+  of the app or a recovery code and leaves the account ready to enroll again.
+- **Lost phone:** `reset_second_factor(username=...)` forgets the key, the recovery codes and
+  the devices and closes the sessions; the next login enrolls again. Who may call it is
+  up to your application. `second_factor_status` and `enrolled_usernames` say who has one.
+- **At rest:** the TOTP key is sealed with AES-GCM and the recovery codes and devices are
+  keyed digests, all under `IDENTITY_SECOND_FACTOR_SECRET` (at least 32 characters). Losing or
+  changing that secret makes every second factor unreadable (503
+  `SECOND_FACTOR_UNREADABLE`) until it is reset.
+
+It adds the repositories `identity_second_factor` and `identity_trusted_device`, registered
+only when it is enabled; call `register_second_factor_entities()` in your
+`register_defaults()` to have them in your migrations.
 
 ### Auth rate limit
 
@@ -1024,6 +1083,9 @@ changes in the environment.
 | `IDENTITY_LOCKOUT_ATTEMPTS`, `IDENTITY_LOCKOUT_SECONDS` | Wrong passwords in a row before the account locks (`5`, `0` turns it off) and how long it stays locked (`900`) |
 | `IDENTITY_PASSWORD_MIN_LENGTH` | Shortest password accepted, `10` by default |
 | `IDENTITY_MAIL_RESET_ENABLED`, `IDENTITY_RESET_CODE_TTL_SECONDS` | Mail the reset code through `MAIL_BACKEND` (`false` by default) and how long it lasts (`900`) |
+| `IDENTITY_SECOND_FACTOR_ENABLED`, `IDENTITY_SECOND_FACTOR_SECRET` | Ask for a TOTP code after the password (`false` by default, needs `AUTH_PROVIDER=repository`) and the secret that seals its keys (at least 32 characters) |
+| `IDENTITY_SECOND_FACTOR_ISSUER`, `IDENTITY_SECOND_FACTOR_CHALLENGE_SECONDS` | Name shown in the authenticator app and how long a started login waits for the code (`600`) |
+| `IDENTITY_TRUSTED_DEVICE_SECONDS`, `IDENTITY_TRUSTED_DEVICE_EXCLUDED_ROLES` | How long a device skips the code (`2592000`, 30 days; `0` turns it off) and the comma-separated roles that never skip it |
 | `IDENTITY_SESSION_CACHE_SECONDS` | How long the session verifier trusts that a session is still open before looking again (`5`); `0` looks every time |
 | `TRUSTED_PROXY_HOPS` | Proxies in front of the app that append to `X-Forwarded-For`. The auth rate limit counts the address the outermost one saw, so a forged header does not open a new bucket. `1` by default (one load balancer), `2` behind CloudFront and an ALB, `0` with no proxy |
 | `MONGO_DSN`, `MONGO_DB` | Mongo connection |
