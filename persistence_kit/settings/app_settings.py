@@ -41,6 +41,7 @@ DEFAULT_MEMORY_JWT_SECRET = "memory-local-secret-not-for-production-12345"
 DEFAULT_MEMORY_JWT_ISSUER = "memory-sandbox"
 DEFAULT_MEMORY_JWT_TTL_SECONDS = 3600
 MIN_SECOND_FACTOR_SECRET_LENGTH = 32
+MIN_RESET_CODE_DIGITS = 6
 
 
 class PersistenceKitSettings(RepoSettings):
@@ -73,9 +74,12 @@ class PersistenceKitSettings(RepoSettings):
     identity_lockout_attempts: int = Field(default=5, ge=0)
     identity_lockout_seconds: int = Field(default=900, ge=0)
     identity_reset_code_ttl_seconds: int = Field(default=900, gt=0)
+    identity_reset_code_digits: int = Field(default=0, ge=0, le=10)
     identity_password_min_length: int = Field(default=10, ge=1)
     identity_mail_reset_enabled: bool = False
     identity_session_cache_seconds: float = Field(default=5.0, ge=0)
+    identity_sessions_per_kind: int = Field(default=0, ge=0)
+    identity_session_max_seconds: int = Field(default=0, ge=0)
     identity_second_factor_enabled: bool = False
     identity_second_factor_secret: str | None = None
     identity_second_factor_issuer: str = Field(default="persistence-kit", min_length=1)
@@ -193,6 +197,12 @@ class PersistenceKitSettings(RepoSettings):
                 "AUTH_RATE_LIMIT_ENABLED cannot be false when STAGE is production."
             )
         return self
+
+    @field_validator("identity_reset_code_digits")
+    def refuse_short_reset_codes(cls, value: int) -> int:
+        if 0 < value < MIN_RESET_CODE_DIGITS:
+            raise ValueError(f"IDENTITY_RESET_CODE_DIGITS goes from {MIN_RESET_CODE_DIGITS} to 10, or 0 for the long code.")
+        return value
 
     @field_validator("memory_seed_role_codes", "identity_trusted_device_excluded_roles", mode="before")
     def split_role_codes(cls, value):

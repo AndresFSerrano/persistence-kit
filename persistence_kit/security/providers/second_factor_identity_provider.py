@@ -1,5 +1,6 @@
 import secrets
-from uuid import UUID, uuid4
+from dataclasses import replace
+from uuid import UUID
 
 from fastapi import HTTPException, status
 
@@ -7,8 +8,9 @@ from persistence_kit.cache.contracts import Cache
 from persistence_kit.contracts.repository import Repository
 from persistence_kit.security.identity_records import IdentitySecondFactor, IdentityTrustedDevice, IdentityUser
 from persistence_kit.security.providers.repository_identity_provider import (
+    ANY_SESSION,
     RepositoryIdentityProvider,
-    _disabled,
+    SessionRequest,
     _error,
     _invalid_token,
     _normalized,
@@ -21,6 +23,8 @@ from persistence_kit.security.registration import (
     SecondFactorLogin,
     SecondFactorStatus,
     SecondFactorStep,
+    SessionOrigin,
+    SessionReplacement,
     UserStatusUpdateResult,
 )
 from persistence_kit.security.sealing import SealedSecretError, SecretSealer
@@ -34,7 +38,6 @@ from persistence_kit.security.totp import (
     provisioning_uri,
 )
 
-CHALLENGE = "second_factor"
 CODE_ATTEMPTS = 5
 CODE_LOCK_SECONDS = 900
 RECOVERY_CODES = 10
@@ -42,12 +45,6 @@ RECOVERY_CODE_LENGTH = 10
 RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEVICE_TOKEN_BYTES = 32
 USED_STEP_SECONDS = TOTP_STEP_SECONDS * (2 * TOTP_DRIFT_STEPS + 2)
-
-
-def _expired_challenge() -> HTTPException:
-    return _error(
-        status.HTTP_401_UNAUTHORIZED, "SECOND_FACTOR_EXPIRED", "La verificación venció. El ingreso empieza de nuevo."
-    )
 
 
 def _wrong_code() -> HTTPException:
@@ -116,13 +113,11 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
         trusted_device_excluded_roles: tuple[str, ...] = (),
         **identity,
     ) -> None:
-        super().__init__(**identity)
+        super().__init__(cache=cache, challenge_seconds=challenge_seconds, **identity)
         self._second_factors = second_factors
         self._trusted_devices = trusted_devices
-        self._cache = cache
         self._sealer = SecretSealer(sealing_secret)
         self._second_factor_issuer = second_factor_issuer
-        self._challenge_seconds = challenge_seconds
         self._trusted_device_seconds = trusted_device_seconds
         self._excluded_roles = frozenset(_normalized(role) for role in trusted_device_excluded_roles)
 
@@ -174,38 +169,20 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
         )
         return token
 
-    def _challenge(self, user: IdentityUser, step: SecondFactorStep) -> LoginChallenge:
-        now = self._clock()
-        token = self._encode(
-            {
-                "sub": user.username,
-                "iss": self._issuer,
-                "iat": int(now),
-                "exp": int(now) + self._challenge_seconds,
-                "token_use": CHALLENGE,
-                "step": step.value,
-                "pwd": str(user.password_changed_at),
-                "jti": uuid4().hex,
-            }
-        )
-        return LoginChallenge(
-            token=token,
-            step=step,
-            expires_in=self._challenge_seconds,
-            device_can_be_trusted=self._can_trust_devices(user),
-        )
+    async def _challenge(
+        self,
+        user: IdentityUser,
+        step: SecondFactorStep,
+        request: SessionRequest,
+        replacement: SessionReplacement | None = None,
+    ) -> LoginChallenge:
+        challenge = await super()._challenge(user, step, request, replacement)
+        asks_code = step is not SecondFactorStep.SESSION
+        return replace(challenge, device_can_be_trusted=asks_code and self._can_trust_devices(user))
 
-    async def _challenged(self, token: str, step: SecondFactorStep) -> tuple[IdentityUser, str]:
-        try:
-            payload = self._decode(token, CHALLENGE)
-        except HTTPException as error:
-            raise _expired_challenge() from error
-        user = await self._user(str(payload["sub"]))
-        if user is None or payload.get("step") != step.value or payload.get("pwd") != str(user.password_changed_at):
-            raise _expired_challenge()
-        if not user.enabled:
-            raise _disabled()
-        return user, str(payload["jti"])
+    async def _second_step_mark(self, user: IdentityUser) -> str:
+        factor = await self._factor(user.username)
+        return str(factor.id) if factor is not None else ""
 
     def _enrollment_secret(self, username: str, challenge_id: str) -> str:
         return encode_totp_secret(self._sealer.derive("enrollment", username, challenge_id, size=TOTP_SECRET_BYTES))
@@ -261,42 +238,67 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
         await self._cache.delete(self._attempts_key(factor.username))
 
     async def _session(
-        self, user: IdentityUser, factor: IdentitySecondFactor, trust_device: bool, codes: tuple[str, ...] = ()
+        self,
+        user: IdentityUser,
+        factor: IdentitySecondFactor,
+        trust_device: bool,
+        codes: tuple[str, ...] = (),
+        request: SessionRequest = ANY_SESSION,
     ) -> SecondFactorLogin:
         return SecondFactorLogin(
-            login=await self._open_session(user),
+            login=await self._open_session(user, request),
             recovery_codes=codes,
             recovery_codes_left=len(_digests(factor)),
             device_token=await self._trust_device(user) if trust_device else None,
         )
 
-    async def authenticate_user(self, *, email: str, password: str) -> LoginResult:
+    async def _entered(self, user: IdentityUser, login: LoginResult, request: SessionRequest) -> SecondFactorLogin:
+        return SecondFactorLogin(
+            login=login,
+            recovery_codes_left=len(_digests(await self._required_factor(user.username))),
+            device_token=await self._trust_device(user) if request.trust_device else None,
+        )
+
+    async def authenticate_user(
+        self, *, email: str, password: str, origin: SessionOrigin | None = None
+    ) -> LoginResult:
         await self._check_credentials(email=email, password=password)
         raise _error(status.HTTP_403_FORBIDDEN, "SECOND_FACTOR_REQUIRED", "Falta el código de verificación.")
 
-    async def start_login(self, *, email: str, password: str, device_token: str | None = None) -> LoginStart:
+    async def start_login(
+        self,
+        *,
+        email: str,
+        password: str,
+        device_token: str | None = None,
+        origin: SessionOrigin | None = None,
+        session_token: str | None = None,
+    ) -> LoginStart:
         user = await self._check_credentials(email=email, password=password)
+        request = self._session_request(user, origin, session_token)
         if await self._factor(user.username) is None:
-            return LoginStart(challenge=self._challenge(user, SecondFactorStep.ENROLL))
+            return LoginStart(challenge=await self._challenge(user, SecondFactorStep.ENROLL, request))
         if await self._trusted_device(user, device_token) is not None:
-            return LoginStart(login=await self._open_session(user))
-        return LoginStart(challenge=self._challenge(user, SecondFactorStep.VERIFY))
+            return await self._open_or_ask(user, request)
+        return LoginStart(challenge=await self._challenge(user, SecondFactorStep.VERIFY, request))
 
     async def start_enrollment(self, *, challenge_token: str) -> SecondFactorEnrollment:
-        user, challenge_id = await self._challenged(challenge_token, SecondFactorStep.ENROLL)
+        answered = await self._challenged(challenge_token, SecondFactorStep.ENROLL)
+        user = answered.user
         if await self._factor(user.username) is not None:
             raise _already_enrolled()
-        secret = self._enrollment_secret(user.username, challenge_id)
+        secret = self._enrollment_secret(user.username, answered.challenge_id)
         uri = provisioning_uri(secret, account=user.email, issuer=self._second_factor_issuer)
         return SecondFactorEnrollment(secret=secret, uri=uri)
 
     async def confirm_enrollment(
         self, *, challenge_token: str, code: str, trust_device: bool = False
     ) -> SecondFactorLogin:
-        user, challenge_id = await self._challenged(challenge_token, SecondFactorStep.ENROLL)
+        answered = await self._challenged(challenge_token, SecondFactorStep.ENROLL)
+        user = answered.user
         if await self._factor(user.username) is not None:
             raise _already_enrolled()
-        secret = self._enrollment_secret(user.username, challenge_id)
+        secret = self._enrollment_secret(user.username, answered.challenge_id)
         codes, digests = self._new_recovery_codes(user.username)
         factor = IdentitySecondFactor(
             username=user.username,
@@ -306,16 +308,21 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
         )
         await self._spend_code(factor, code, recovery_allowed=False)
         await self._second_factors.add(factor)
-        return await self._session(user, factor, trust_device, codes)
+        return await self._session(user, factor, trust_device, codes, answered.request)
 
     async def complete_login(
         self, *, challenge_token: str, code: str, trust_device: bool = False
     ) -> SecondFactorLogin:
-        user, _ = await self._challenged(challenge_token, SecondFactorStep.VERIFY)
+        answered = await self._challenged(challenge_token, SecondFactorStep.VERIFY)
+        user = answered.user
         factor = await self._required_factor(user.username)
         await self._spend_code(factor, code, recovery_allowed=True)
         await self._second_factors.update(factor)
-        return await self._session(user, factor, trust_device)
+        request = replace(answered.request, trust_device=trust_device)
+        started = await self._open_or_ask(user, request)
+        if started.login is None:
+            return SecondFactorLogin(challenge=started.challenge, recovery_codes_left=len(_digests(factor)))
+        return await self._entered(user, started.login, request)
 
     async def change_own_password(
         self,
@@ -324,6 +331,7 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
         current_password: str,
         new_password: str,
         device_token: str | None = None,
+        origin: SessionOrigin | None = None,
     ) -> SecondFactorLogin:
         payload = await self.verify_access_token(access_token=access_token)
         user = await self._user(str(payload["sub"]))
@@ -334,7 +342,8 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
         await self.change_password(
             access_token=access_token, current_password=current_password, new_password=new_password
         )
-        return await self._session(await self._require_user(user.username), factor, trusted)
+        renewed = await self._require_user(user.username)
+        return await self._session(renewed, factor, trusted, request=self._session_request(renewed, origin))
 
     async def _set_password(self, user: IdentityUser, password: str) -> None:
         await super()._set_password(user, password)

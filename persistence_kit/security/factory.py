@@ -1,5 +1,6 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, status
 
@@ -13,6 +14,9 @@ from persistence_kit.settings import (
     EncryptedType,
 )
 from persistence_kit.security.ports import KeyProvider
+
+if TYPE_CHECKING:
+    from persistence_kit.mail.message import MailMessage
 
 MEMORY_JWT_SECRET = DEFAULT_MEMORY_JWT_SECRET
 MEMORY_JWT_ISSUER = DEFAULT_MEMORY_JWT_ISSUER
@@ -109,13 +113,16 @@ def _identity_provider_cached(
     )
 
 
-def _identity_parts(mail_reset_enabled: bool) -> dict[str, object]:
+def _identity_parts(mail_reset_enabled: bool, limits_sessions: bool) -> dict[str, object]:
     from persistence_kit.repository_factory import get_repo
+    from persistence_kit.repository_factory.registry.entity_registry import ENTITY_CONFIG
     from persistence_kit.security.identity_records import (
         IDENTITY_REFRESH_TOKEN_KEY,
         IDENTITY_RESET_CODE_KEY,
+        IDENTITY_SESSION_KEY,
         IDENTITY_USER_KEY,
         ensure_identity_entities_registered,
+        ensure_session_entities_registered,
     )
 
     ensure_identity_entities_registered()
@@ -124,8 +131,12 @@ def _identity_parts(mail_reset_enabled: bool) -> dict[str, object]:
         from persistence_kit.mail.factory import get_mail_sender
 
         mail_sender = get_mail_sender()
+    users = get_repo(IDENTITY_USER_KEY)
+    if limits_sessions:
+        ensure_session_entities_registered()
     return {
-        "users": get_repo(IDENTITY_USER_KEY),
+        "users": users,
+        "sessions": get_repo(IDENTITY_SESSION_KEY) if IDENTITY_SESSION_KEY in ENTITY_CONFIG else None,
         "refresh_tokens": get_repo(IDENTITY_REFRESH_TOKEN_KEY),
         "reset_codes": get_repo(IDENTITY_RESET_CODE_KEY),
         "mail_sender": mail_sender,
@@ -144,11 +155,22 @@ def _repository_identity_provider(
     password_min_length: int,
     mail_reset_enabled: bool,
     session_cache_seconds: float = 5.0,
+    reset_code_digits: int = 0,
+    sessions_per_kind: int = 0,
+    session_max_seconds: int = 0,
+    challenge_seconds: int = 600,
 ) -> IdentityProvider:
+    from persistence_kit.cache.factory import get_cache
     from persistence_kit.security.providers.repository_identity_provider import RepositoryIdentityProvider
 
+    needs_cache = reset_code_digits > 0 or sessions_per_kind > 0
     return RepositoryIdentityProvider(
-        **_identity_parts(mail_reset_enabled),
+        **_identity_parts(mail_reset_enabled, sessions_per_kind > 0 or session_max_seconds > 0),
+        cache=get_cache(SECOND_FACTOR_CACHE_NAME) if needs_cache else None,
+        challenge_seconds=challenge_seconds,
+        reset_code_digits=reset_code_digits,
+        sessions_per_kind=sessions_per_kind,
+        session_max_seconds=session_max_seconds,
         jwt_secret=secret,
         jwt_issuer=issuer,
         access_ttl_seconds=access_ttl_seconds,
@@ -178,6 +200,9 @@ def _second_factor_identity_provider(
     challenge_seconds: int,
     trusted_device_seconds: int,
     trusted_device_excluded_roles: tuple[str, ...],
+    reset_code_digits: int = 0,
+    sessions_per_kind: int = 0,
+    session_max_seconds: int = 0,
 ) -> SecondFactorProvider:
     from persistence_kit.cache.factory import get_cache
     from persistence_kit.repository_factory import get_repo
@@ -190,7 +215,10 @@ def _second_factor_identity_provider(
 
     ensure_second_factor_entities_registered()
     return SecondFactorIdentityProvider(
-        **_identity_parts(mail_reset_enabled),
+        **_identity_parts(mail_reset_enabled, sessions_per_kind > 0 or session_max_seconds > 0),
+        reset_code_digits=reset_code_digits,
+        sessions_per_kind=sessions_per_kind,
+        session_max_seconds=session_max_seconds,
         second_factors=get_repo(IDENTITY_SECOND_FACTOR_KEY),
         trusted_devices=get_repo(IDENTITY_TRUSTED_DEVICE_KEY),
         cache=get_cache(SECOND_FACTOR_CACHE_NAME),
@@ -236,6 +264,14 @@ def _repository_identity_options(settings: PersistenceKitSettings) -> tuple:
     )
 
 
+def _session_options(settings: PersistenceKitSettings) -> tuple[int, int, int]:
+    return (
+        settings.identity_reset_code_digits,
+        settings.identity_sessions_per_kind,
+        settings.identity_session_max_seconds,
+    )
+
+
 def get_second_factor_provider(settings: PersistenceKitSettings) -> SecondFactorProvider:
     if settings.auth_provider != AuthProvider.REPOSITORY or not settings.identity_second_factor_enabled:
         raise HTTPException(
@@ -249,14 +285,29 @@ def get_second_factor_provider(settings: PersistenceKitSettings) -> SecondFactor
         settings.identity_second_factor_challenge_seconds,
         settings.identity_trusted_device_seconds,
         settings.identity_trusted_device_excluded_roles,
+        *_session_options(settings),
     )
 
 
-def get_identity_provider(settings: PersistenceKitSettings) -> IdentityProvider:
+def get_identity_provider(
+    settings: PersistenceKitSettings, *, reset_mail: "Callable[[str, str, int], MailMessage] | None" = None
+) -> IdentityProvider:
+    """`reset_mail` takes the email, the code and the minutes it lasts and returns the message to send.
+
+    Only the `repository` provider uses it; without it the kit writes a plain text of its own.
+    """
     if settings.auth_provider == AuthProvider.REPOSITORY:
         if settings.identity_second_factor_enabled:
-            return get_second_factor_provider(settings)
-        return _repository_identity_provider(*_repository_identity_options(settings))
+            provider = get_second_factor_provider(settings)
+        else:
+            provider = _repository_identity_provider(
+                *_repository_identity_options(settings),
+                *_session_options(settings),
+                settings.identity_second_factor_challenge_seconds,
+            )
+        if reset_mail is not None:
+            provider.use_reset_mail(reset_mail)
+        return provider
     return _identity_provider_cached(
         settings.auth_provider.value,
         settings.aws_region,

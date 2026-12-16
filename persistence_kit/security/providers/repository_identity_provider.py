@@ -4,20 +4,30 @@ import hmac
 import secrets
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
 
+from persistence_kit.cache.contracts import Cache
 from persistence_kit.contracts.repository import Repository
 from persistence_kit.mail.contracts import MailSender
 from persistence_kit.mail.message import MailMessage
-from persistence_kit.security.identity_records import IdentityRefreshToken, IdentityResetCode, IdentityUser
+from persistence_kit.security.identity_records import (
+    IdentityRefreshToken,
+    IdentityResetCode,
+    IdentitySession,
+    IdentityUser,
+)
 from persistence_kit.security.passwords import DEFAULT_SCRYPT_COST, ScryptCost, hash_password, needs_rehash, verify_password
 from persistence_kit.security.ports import IdentityProvider
 from persistence_kit.security.registration import (
+    LoginChallenge,
     LoginResult,
+    LoginStart,
     LogoutResult,
+    OpenSession,
     PasswordChangeResult,
     PasswordResetCodeRequestResult,
     PasswordResetConfirmResult,
@@ -27,18 +37,26 @@ from persistence_kit.security.registration import (
     RegisteredUsersPageResult,
     RegistrationResult,
     RoleAssignmentResult,
+    SecondFactorLogin,
+    SecondFactorStep,
+    SessionOrigin,
+    SessionReplacement,
     UserStatusUpdateResult,
 )
 
 ACCESS = "access"
 ID = "id"
 REFRESH = "refresh"
+CHALLENGE = "second_factor"
 ALGORITHM = "HS256"
 MIN_SECRET_LENGTH = 32
 MAX_PASSWORD_LENGTH = 512
 MAX_RESET_ATTEMPTS = 5
 MAX_CACHED_SESSIONS = 4096
 PAGE = 200
+MIN_RESET_DIGITS = 6
+MAX_RESET_DIGITS = 10
+NEWER_BY_SECONDS = 0.001
 SESSION_CLOSED = "La sesión ya se cerró."
 RESET_MESSAGE = "Si el usuario existe, se envió el código de recuperación al correo."
 RESET_SUBJECT = "Código para restablecer la contraseña"
@@ -69,6 +87,18 @@ def _invalid_reset() -> HTTPException:
     return _error(status.HTTP_400_BAD_REQUEST, "INVALID_RESET_REQUEST", "Código inválido o expirado. Solicita uno nuevo.")
 
 
+def _expired_challenge() -> HTTPException:
+    return _error(
+        status.HTTP_401_UNAUTHORIZED, "SECOND_FACTOR_EXPIRED", "La verificación venció. El ingreso empieza de nuevo."
+    )
+
+
+def _replacement_required() -> HTTPException:
+    return _error(
+        status.HTTP_403_FORBIDDEN, "SESSION_REPLACEMENT_REQUIRED", "Hay otra sesión abierta en un equipo del mismo tipo."
+    )
+
+
 def _normalized(value: str) -> str:
     return value.strip().lower()
 
@@ -95,6 +125,61 @@ def _joined_roles(roles: list[str]) -> str:
     return ",".join(dict.fromkeys(roles))
 
 
+def _idle_order(row: IdentitySession) -> tuple[float, float, str]:
+    return row.last_used_at, row.started_at, row.session_id
+
+
+def _open_session_view(row: IdentitySession) -> OpenSession:
+    return OpenSession(
+        session_id=row.session_id,
+        kind=row.kind,
+        device=row.device,
+        place=row.place,
+        started_at=row.started_at,
+        last_used_at=row.last_used_at,
+        ends_at=row.ends_at,
+    )
+
+
+ResetMail = Callable[[str, str, int], MailMessage]
+
+
+@dataclass(frozen=True)
+class SessionRequest:
+    """What a login remembers between its steps about the session it is going to open."""
+
+    origin: SessionOrigin | None = None
+    replaces: str | None = None
+    closing: str | None = None
+    trust_device: bool = False
+    mark: str = ""
+
+    def saved(self) -> dict[str, Any]:
+        origin = self.origin
+        return {
+            "origin": [origin.kind, origin.device, origin.place] if origin is not None else None,
+            "replaces": self.replaces,
+            "closing": self.closing,
+            "trust_device": self.trust_device,
+            "mark": self.mark,
+        }
+
+    @classmethod
+    def read(cls, saved: dict[str, Any]) -> "SessionRequest":
+        origin = saved["origin"]
+        return cls(**{**saved, "origin": SessionOrigin(*origin) if origin else None})
+
+
+ANY_SESSION = SessionRequest()
+
+
+@dataclass(frozen=True)
+class AnsweredChallenge:
+    user: IdentityUser
+    challenge_id: str
+    request: SessionRequest
+
+
 class RepositoryIdentityProvider(IdentityProvider):
     def __init__(
         self,
@@ -115,11 +200,22 @@ class RepositoryIdentityProvider(IdentityProvider):
         password_cost: ScryptCost = DEFAULT_SCRYPT_COST,
         session_cache_seconds: float = 5.0,
         clock: Callable[[], float] = time.time,
+        reset_code_digits: int = 0,
+        reset_mail: ResetMail | None = None,
+        sessions: Repository[IdentitySession, UUID] | None = None,
+        sessions_per_kind: int = 0,
+        session_max_seconds: int = 0,
+        challenge_seconds: int = 600,
+        cache: Cache | None = None,
     ) -> None:
         if len(jwt_secret) < MIN_SECRET_LENGTH:
             raise ValueError(f"The signing secret needs at least {MIN_SECRET_LENGTH} characters.")
         if session_cache_seconds < 0:
             raise ValueError("The session cache cannot last a negative time.")
+        if reset_code_digits and not MIN_RESET_DIGITS <= reset_code_digits <= MAX_RESET_DIGITS:
+            raise ValueError(f"A reset code has from {MIN_RESET_DIGITS} to {MAX_RESET_DIGITS} digits, or 0 for the long one.")
+        if sessions_per_kind > 0 and (sessions is None or cache is None):
+            raise ValueError("A limit of sessions needs the repository of sessions and a cache.")
         self._users = users
         self._refresh_tokens = refresh_tokens
         self._reset_codes = reset_codes
@@ -138,6 +234,16 @@ class RepositoryIdentityProvider(IdentityProvider):
         self._open_sessions: dict[str, float] = {}
         self._clock = clock
         self._decoy_hash: str | None = None
+        self._reset_digits = reset_code_digits
+        self._reset_mail = reset_mail
+        self._sessions = sessions
+        self._sessions_per_kind = sessions_per_kind
+        self._session_max = session_max_seconds
+        self._challenge_seconds = challenge_seconds
+        self._cache = cache
+
+    def use_reset_mail(self, reset_mail: ResetMail) -> None:
+        self._reset_mail = reset_mail
 
     async def _hash(self, password: str) -> str:
         return await asyncio.to_thread(hash_password, password, self._cost)
@@ -163,6 +269,9 @@ class RepositoryIdentityProvider(IdentityProvider):
                 "INVALID_PASSWORD",
                 f"La contraseña no puede pasar de {MAX_PASSWORD_LENGTH} caracteres.",
             )
+
+    def check_new_password(self, *, password: str) -> None:
+        self._check_password(password)
 
     async def _user(self, login: str) -> IdentityUser | None:
         normalized = _normalized(login)
@@ -212,7 +321,9 @@ class RepositoryIdentityProvider(IdentityProvider):
             "exp": int(now) + self._access_ttl,
         }
 
-    async def _issue(self, user: IdentityUser, session_id: str) -> tuple[str, str, str, str]:
+    async def _issue(
+        self, user: IdentityUser, session_id: str, *, tracked: bool = False, ends_at: float | None = None
+    ) -> tuple[str, str, str, str]:
         now = self._clock()
         claims = self._claims(user, now, session_id)
         access = self._encode({**claims, "token_use": ACCESS, "jti": uuid4().hex})
@@ -227,17 +338,18 @@ class RepositoryIdentityProvider(IdentityProvider):
         )
         jti = uuid4().hex
         expires_at = now + self._refresh_ttl
-        refresh = self._encode(
-            {
-                "sub": user.username,
-                "sid": session_id,
-                "iss": self._issuer,
-                "iat": int(now),
-                "exp": int(expires_at),
-                "token_use": REFRESH,
-                "jti": jti,
-            }
-        )
+        if ends_at is not None:
+            expires_at = min(expires_at, ends_at)
+        payload = {
+            "sub": user.username,
+            "sid": session_id,
+            "iss": self._issuer,
+            "iat": int(now),
+            "exp": int(expires_at),
+            "token_use": REFRESH,
+            "jti": jti,
+        }
+        refresh = self._encode({**payload, "tracked": True} if tracked else payload)
         await self._refresh_tokens.add(
             IdentityRefreshToken(
                 jti=jti, username=user.username, family_id=session_id, issued_at=now, expires_at=expires_at
@@ -288,7 +400,37 @@ class RepositoryIdentityProvider(IdentityProvider):
                 row.revoked_at = now
                 await self._refresh_tokens.update(row)
 
+    async def _session_rows(self, username: str) -> list[IdentitySession]:
+        if self._sessions is None:
+            return []
+        return list(await self._sessions.list_by_fields({"username": username}, limit=None))
+
+    async def _session_row(self, username: str, session_id: str) -> IdentitySession | None:
+        if self._sessions is None or not session_id:
+            return None
+        row = await self._sessions.get_by_index("session_id", session_id)
+        return row if row is not None and row.username == username else None
+
+    async def _open_rows(self, username: str) -> list[IdentitySession]:
+        """The sessions with a token that still renews, from the idlest to the last one used."""
+        rows = await self._session_rows(username)
+        if not rows:
+            return []
+        now = self._clock()
+        tokens = await self._tokens_of({"username": username})
+        live = {token.family_id for token in tokens if token.revoked_at is None and token.expires_at > now}
+        return sorted((row for row in rows if row.session_id in live), key=_idle_order)
+
+    async def _close(self, username: str, session_id: str) -> None:
+        """The record goes first: a renewal that crosses this one finds it missing and closes itself."""
+        row = await self._session_row(username, session_id)
+        if row is not None:
+            await self._sessions.delete(row.id)
+        await self._revoke(await self._tokens_of({"family_id": session_id, "username": username}))
+
     async def _revoke_sessions(self, username: str) -> None:
+        for row in await self._session_rows(username):
+            await self._sessions.delete(row.id)
         await self._revoke(await self._tokens_of({"username": username}))
 
     async def _prune(self, username: str) -> None:
@@ -296,6 +438,11 @@ class RepositoryIdentityProvider(IdentityProvider):
         for row in await self._tokens_of({"username": username}):
             if row.expires_at <= now:
                 await self._refresh_tokens.delete(row.id)
+        rows = await self._session_rows(username)
+        live = {row.session_id for row in await self._open_rows(username)} if rows else set()
+        for row in rows:
+            if row.session_id not in live:
+                await self._sessions.delete(row.id)
 
     async def _set_password(self, user: IdentityUser, password: str) -> None:
         user.password_hash = await self._hash(password)
@@ -391,9 +538,99 @@ class RepositoryIdentityProvider(IdentityProvider):
         await self._users.update(user)
         return user
 
-    async def _open_session(self, user: IdentityUser) -> LoginResult:
+    def _session_request(
+        self, user: IdentityUser, origin: SessionOrigin | None, session_token: str | None = None
+    ) -> SessionRequest:
+        if origin is None or self._sessions is None:
+            return ANY_SESSION
+        return SessionRequest(origin=origin, replaces=self._own_session(user, session_token))
+
+    def _own_session(self, user: IdentityUser, session_token: str | None) -> str | None:
+        if not session_token:
+            return None
+        try:
+            payload = self._decode(session_token, REFRESH)
+        except HTTPException:
+            return None
+        return str(payload.get("sid") or "") or None if payload["sub"] == user.username else None
+
+    async def _second_step_mark(self, user: IdentityUser) -> str:
+        return ""
+
+    async def _challenge(
+        self,
+        user: IdentityUser,
+        step: SecondFactorStep,
+        request: SessionRequest,
+        replacement: SessionReplacement | None = None,
+    ) -> LoginChallenge:
+        now = self._clock()
+        challenge_id = uuid4().hex
+        payload = {
+            "sub": user.username,
+            "iss": self._issuer,
+            "iat": int(now),
+            "exp": int(now) + self._challenge_seconds,
+            "token_use": CHALLENGE,
+            "step": step.value,
+            "pwd": str(user.password_changed_at),
+            "jti": challenge_id,
+        }
+        if request.origin is not None and self._cache is not None:
+            payload["kept"] = True
+            await self._cache.set(f"challenge:{challenge_id}", request.saved(), ttl_seconds=self._challenge_seconds)
+        return LoginChallenge(
+            token=self._encode(payload),
+            step=step,
+            expires_in=self._challenge_seconds,
+            device_can_be_trusted=False,
+            replacement=replacement,
+        )
+
+    async def _challenged(self, token: str, step: SecondFactorStep) -> AnsweredChallenge:
+        try:
+            payload = self._decode(token, CHALLENGE)
+        except HTTPException as error:
+            raise _expired_challenge() from error
+        user = await self._user(str(payload["sub"]))
+        if user is None or payload.get("step") != step.value or payload.get("pwd") != str(user.password_changed_at):
+            raise _expired_challenge()
+        if not user.enabled:
+            raise _disabled()
+        challenge_id = str(payload["jti"])
+        if not payload.get("kept"):
+            return AnsweredChallenge(user, challenge_id, ANY_SESSION)
+        saved = await self._cache.get(f"challenge:{challenge_id}") if self._cache is not None else None
+        if saved is None:
+            raise _expired_challenge()
+        return AnsweredChallenge(user, challenge_id, SessionRequest.read(saved))
+
+    async def _open_or_ask(self, user: IdentityUser, request: SessionRequest) -> LoginStart:
+        origin = request.origin
+        if origin is None or self._sessions_per_kind <= 0:
+            return LoginStart(login=await self._open_session(user, request))
+        rows = [row for row in await self._open_rows(user.username) if row.session_id != request.replaces]
+        rivals = [row for row in rows if row.kind == origin.kind]
+        if len(rivals) < self._sessions_per_kind:
+            return LoginStart(login=await self._open_session(user, request))
+        closing = rivals[0]
+        staying = tuple(_open_session_view(row) for row in reversed(rows) if row is not closing)
+        kept = replace(request, closing=closing.session_id, mark=await self._second_step_mark(user))
+        replacement = SessionReplacement(origin=origin, closing=_open_session_view(closing), staying=staying)
+        return LoginStart(challenge=await self._challenge(user, SecondFactorStep.SESSION, kept, replacement))
+
+    async def _open_session(self, user: IdentityUser, request: SessionRequest = ANY_SESSION) -> LoginResult:
         await self._prune(user.username)
-        access, identity, refresh, _ = await self._issue(user, uuid4().hex)
+        if request.replaces is not None:
+            await self._close(user.username, request.replaces)
+        session_id, origin, ends_at = uuid4().hex, request.origin, None
+        if origin is not None and self._session_max > 0:
+            ends_at = self._clock() + self._session_max
+        access, identity, refresh, _ = await self._issue(
+            user, session_id, tracked=origin is not None, ends_at=ends_at
+        )
+        if origin is not None:
+            await self._track(user.username, session_id, origin, ends_at)
         return LoginResult(
             access_token=access,
             id_token=identity,
@@ -402,8 +639,90 @@ class RepositoryIdentityProvider(IdentityProvider):
             token_type="Bearer",
         )
 
-    async def authenticate_user(self, *, email: str, password: str) -> LoginResult:
-        return await self._open_session(await self._check_credentials(email=email, password=password))
+    async def _track(self, username: str, session_id: str, origin: SessionOrigin, ends_at: float | None) -> None:
+        """Records the session and then closes the spare ones, so of two logins at once the last sees both."""
+        now = self._clock()
+        others = [row for row in await self._open_rows(username) if row.kind == origin.kind]
+        newest = max((row.last_used_at for row in others), default=0.0)
+        await self._sessions.add(
+            IdentitySession(
+                session_id=session_id,
+                username=username,
+                kind=origin.kind,
+                device=origin.device,
+                place=origin.place,
+                started_at=now,
+                last_used_at=max(now, newest + NEWER_BY_SECONDS),
+                ends_at=ends_at,
+            )
+        )
+        if self._sessions_per_kind <= 0:
+            return
+        open_now = [row for row in await self._open_rows(username) if row.kind == origin.kind]
+        for row in open_now[: -self._sessions_per_kind]:
+            await self._close(username, row.session_id)
+
+    async def authenticate_user(
+        self, *, email: str, password: str, origin: SessionOrigin | None = None
+    ) -> LoginResult:
+        started = await self.start_login(email=email, password=password, origin=origin)
+        if started.login is None:
+            raise _replacement_required()
+        return started.login
+
+    async def start_login(
+        self,
+        *,
+        email: str,
+        password: str,
+        device_token: str | None = None,
+        origin: SessionOrigin | None = None,
+        session_token: str | None = None,
+    ) -> LoginStart:
+        user = await self._check_credentials(email=email, password=password)
+        return await self._open_or_ask(user, self._session_request(user, origin, session_token))
+
+    async def replace_session(self, *, challenge_token: str) -> SecondFactorLogin:
+        answered = await self._challenged(challenge_token, SecondFactorStep.SESSION)
+        user, request = answered.user, answered.request
+        if request.closing is None or request.mark != await self._second_step_mark(user):
+            raise _expired_challenge()
+        taken = await self._cache.increment(f"taken:{answered.challenge_id}", ttl_seconds=self._challenge_seconds)
+        if taken != 1:
+            raise _expired_challenge()
+        await self._cache.delete(f"challenge:{answered.challenge_id}")
+        await self._close(user.username, request.closing)
+        return await self._entered(user, await self._open_session(user, request), request)
+
+    async def _entered(self, user: IdentityUser, login: LoginResult, request: SessionRequest) -> SecondFactorLogin:
+        return SecondFactorLogin(login=login)
+
+    async def change_own_password(
+        self,
+        *,
+        access_token: str,
+        current_password: str,
+        new_password: str,
+        device_token: str | None = None,
+        origin: SessionOrigin | None = None,
+    ) -> SecondFactorLogin:
+        payload = await self.verify_access_token(access_token=access_token)
+        await self.change_password(
+            access_token=access_token, current_password=current_password, new_password=new_password
+        )
+        user = await self._require_user(str(payload["sub"]))
+        return SecondFactorLogin(login=await self._open_session(user, self._session_request(user, origin)))
+
+    async def list_sessions(self, *, username: str) -> tuple[OpenSession, ...]:
+        rows = await self._open_rows(_normalized(username))
+        return tuple(_open_session_view(row) for row in reversed(rows))
+
+    async def close_session(self, *, username: str, session_id: str) -> bool:
+        owner = _normalized(username)
+        if session_id not in {row.session_id for row in await self._open_rows(owner)}:
+            return False
+        await self._close(owner, session_id)
+        return True
 
     async def refresh_tokens(self, *, refresh_token: str, login: str | None = None) -> RefreshTokensResult:
         payload = self._decode(refresh_token, REFRESH)
@@ -411,7 +730,7 @@ class RepositoryIdentityProvider(IdentityProvider):
         if stored is None or stored.username != payload["sub"]:
             raise _invalid_token("Refresh token inválido.")
         if stored.revoked_at is not None and stored.replaced_by is not None:
-            await self._revoke(await self._tokens_of({"family_id": stored.family_id}))
+            await self._close(stored.username, stored.family_id)
             raise _error(status.HTTP_401_UNAUTHORIZED, "REFRESH_TOKEN_REUSED", "La sesión se cerró por seguridad.")
         if stored.revoked_at is not None:
             raise _invalid_token("La sesión ya se cerró.")
@@ -422,10 +741,18 @@ class RepositoryIdentityProvider(IdentityProvider):
             raise _invalid_token("Refresh token inválido.")
         if not user.enabled:
             raise _disabled()
-        access, identity, refresh, jti = await self._issue(user, stored.family_id)
+        tracked = payload.get("tracked") is True and self._sessions is not None
+        row = await self._session_row(user.username, stored.family_id) if tracked else None
+        if tracked and row is None:
+            raise _invalid_token(SESSION_CLOSED)
+        access, identity, refresh, jti = await self._issue(
+            user, stored.family_id, tracked=tracked, ends_at=row.ends_at if row is not None else None
+        )
         stored.revoked_at = self._clock()
         stored.replaced_by = jti
         await self._refresh_tokens.update(stored)
+        if row is not None:
+            await self._note_use(row)
         return RefreshTokensResult(
             access_token=access,
             id_token=identity,
@@ -433,6 +760,14 @@ class RepositoryIdentityProvider(IdentityProvider):
             expires_in=self._access_ttl,
             token_type="Bearer",
         )
+
+    async def _note_use(self, row: IdentitySession) -> None:
+        current = await self._session_row(row.username, row.session_id)
+        if current is None:
+            await self._revoke(await self._tokens_of({"family_id": row.session_id, "username": row.username}))
+            raise _invalid_token(SESSION_CLOSED)
+        current.last_used_at = self._clock()
+        await self._sessions.update(current)
 
     async def logout(
         self,
@@ -449,7 +784,7 @@ class RepositoryIdentityProvider(IdentityProvider):
             raise _error(status.HTTP_400_BAD_REQUEST, "INVALID_REQUEST", "Falta el token de la sesión.")
         session_id = str(payload.get("sid", ""))
         if session_id:
-            await self._revoke(await self._tokens_of({"family_id": session_id, "username": payload["sub"]}))
+            await self._close(str(payload["sub"]), session_id)
         return LogoutResult(message="Sesión cerrada correctamente.")
 
     async def set_user_enabled(self, *, username: str, enabled: bool) -> UserStatusUpdateResult:
@@ -466,6 +801,8 @@ class RepositoryIdentityProvider(IdentityProvider):
 
     async def delete_user(self, *, username: str) -> None:
         user = await self._require_user(username)
+        for session in await self._session_rows(user.username):
+            await self._sessions.delete(session.id)
         for row in await self._tokens_of({"username": user.username}):
             self._forget_session(row.family_id)
             await self._refresh_tokens.delete(row.id)
@@ -507,28 +844,48 @@ class RepositoryIdentityProvider(IdentityProvider):
     async def _codes_of(self, username: str) -> list[IdentityResetCode]:
         return list(await self._reset_codes.list_by_fields({"username": username}, limit=None))
 
+    def _keyed_digest(self, *parts: str) -> str:
+        return hmac.new(self._secret.encode(), "\0".join(parts).encode(), hashlib.sha256).hexdigest()
+
+    def _reset_key(self, username: str) -> str:
+        return f"reset:{self._keyed_digest('reset-attempts', username)}"
+
+    def _new_reset_code(self) -> str:
+        if self._reset_digits <= 0:
+            return secrets.token_urlsafe(24)
+        return f"{secrets.randbelow(10**self._reset_digits):0{self._reset_digits}d}"
+
+    def _reset_digest(self, username: str, code: str) -> str:
+        given = "".join(code.split())
+        return self._keyed_digest("reset-code", username, given) if self._reset_digits > 0 else _code_digest(given)
+
+    def _reset_message(self, email: str, code: str) -> MailMessage:
+        minutes = max(1, self._reset_ttl // 60)
+        if self._reset_mail is not None:
+            return self._reset_mail(email, code, minutes)
+        return MailMessage(
+            subject=self._reset_subject,
+            to=email,
+            text=f"Código para restablecer la contraseña: {code}\nVence en {minutes} minutos.",
+        )
+
     async def request_password_reset_code(self, *, login: str) -> PasswordResetCodeRequestResult:
         user = await self._user(login)
         if user is None or not user.enabled or self._mail_sender is None:
             return PasswordResetCodeRequestResult(message=RESET_MESSAGE)
         for code in await self._codes_of(user.username):
             await self._reset_codes.delete(code.id)
-        code = secrets.token_urlsafe(24)
+        if self._reset_digits > 0 and self._cache is not None:
+            await self._cache.delete(self._reset_key(user.username))
+        code = self._new_reset_code()
         await self._reset_codes.add(
             IdentityResetCode(
                 username=user.username,
-                code_hash=_code_digest(code),
+                code_hash=self._reset_digest(user.username, code),
                 expires_at=self._clock() + self._reset_ttl,
             )
         )
-        minutes = max(1, self._reset_ttl // 60)
-        await self._mail_sender.send(
-            MailMessage(
-                subject=self._reset_subject,
-                to=user.email,
-                text=f"Código para restablecer la contraseña: {code}\nVence en {minutes} minutos.",
-            )
-        )
+        await self._mail_sender.send(self._reset_message(user.email, code))
         return PasswordResetCodeRequestResult(message=RESET_MESSAGE)
 
     async def confirm_password_reset(
@@ -538,22 +895,42 @@ class RepositoryIdentityProvider(IdentityProvider):
         confirmation_code: str,
         new_password: str,
     ) -> PasswordResetConfirmResult:
-        user = await self._user(username)
-        codes = await self._codes_of(user.username) if user is not None else []
-        if user is None or not codes:
-            raise _invalid_reset()
-        stored = codes[0]
-        if stored.expires_at <= self._clock() or stored.attempts >= MAX_RESET_ATTEMPTS:
-            await self._reset_codes.delete(stored.id)
-            raise _invalid_reset()
-        if not hmac.compare_digest(stored.code_hash, _code_digest(confirmation_code)):
-            stored.attempts += 1
-            await self._reset_codes.update(stored)
-            raise _invalid_reset()
         self._check_password(new_password)
+        owner = _normalized(username)
+        user = await self._user(owner)
+        codes = await self._codes_of(owner)
+        stored = codes[0] if user is not None and codes else None
+        digest = self._reset_digest(owner, confirmation_code)
+        if self._reset_digits > 0 and self._cache is not None:
+            await self._check_counted_code(owner, stored, digest, self._cache)
+        else:
+            await self._check_stored_code(stored, digest)
         await self._reset_codes.delete(stored.id)
         await self._set_password(user, new_password)
         return PasswordResetConfirmResult(message="Contraseña actualizada correctamente.")
+
+    async def _check_counted_code(
+        self, owner: str, stored: IdentityResetCode | None, digest: str, cache: Cache
+    ) -> None:
+        """Counts before comparing, and spends the same work with and without an account."""
+        key = self._reset_key(owner)
+        tries = await cache.increment(key, ttl_seconds=self._reset_ttl)
+        expected = stored.code_hash if stored is not None else self._keyed_digest("reset-code", owner)
+        matches = hmac.compare_digest(expected, digest)
+        if stored is None or not matches or tries > MAX_RESET_ATTEMPTS or stored.expires_at <= self._clock():
+            raise _invalid_reset()
+        await cache.delete(key)
+
+    async def _check_stored_code(self, stored: IdentityResetCode | None, digest: str) -> None:
+        if stored is None:
+            raise _invalid_reset()
+        if stored.expires_at <= self._clock() or stored.attempts >= MAX_RESET_ATTEMPTS:
+            await self._reset_codes.delete(stored.id)
+            raise _invalid_reset()
+        if not hmac.compare_digest(stored.code_hash, digest):
+            stored.attempts += 1
+            await self._reset_codes.update(stored)
+            raise _invalid_reset()
 
     async def resolve_email_from_access_token(self, *, access_token: str) -> str | None:
         try:
