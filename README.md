@@ -291,7 +291,7 @@ add, not an obscure `ImportError`.
 | `restclient/` | HTTP client with pluggable auth, endpoint resolution, retries and DTO decoding |
 | `cache/` | Key-value cache with TTL and atomic counters: memory, Mongo or DynamoDB |
 | `mail/` | Outbound mail through an SMTP relay, with templates that live in the app |
-| `excel/` | `.xlsx` workbooks with several sheets, real dates and columns sized to their content |
+| `excel/` | Writes `.xlsx` workbooks with several sheets and real dates, and reads the tables of an `.xlsx` or a CSV |
 | `resilience/` | Circuit breaker, shared by anything that calls out |
 | `api/` | Reusable FastAPI pieces: error handlers, pagination, rate limiting, encrypted routes |
 | `bootstrap/` | Startup helpers, configuration registry, seed orchestration |
@@ -358,9 +358,12 @@ for any type:
   passes as `audio/ogg` or `audio/opus`, an M4A as `audio/mp4` or `video/mp4`, a
   `.docx` as `application/zip`. Synonyms such as `image/jpg` or `audio/x-wav` are
   resolved with `CONTENT_ALIASES`.
-- Text types (`text/*`, JSON, XML, YAML, CSV and any `+json` or `+xml` type) must
-  be valid UTF-8 without NUL bytes. A CSV saved by Excel in Windows-1252 is
-  rejected; ask for UTF-8 or turn the check off for that storage.
+- Text types (`text/*`, JSON, XML, YAML and any `+json` or `+xml` type) must be
+  valid UTF-8 without NUL bytes.
+- A CSV (`text/csv` or `application/csv`) may also be UTF-16 with its byte order
+  mark or Windows-1252, the other two encodings Excel saves. NUL bytes outside
+  UTF-16 and control characters are rejected, so a binary renamed to `.csv` does
+  not pass. Windows-1252 is accepted since 3.36.0.
 - Any other type that nothing above recognizes, such as `application/octet-stream`
   or a custom `application/x-...`, is rejected, because its content cannot be
   checked: "No es posible comprobar el contenido de un archivo de tipo ...". Since
@@ -1027,6 +1030,58 @@ a sheet has no headers, a row has more cells than headers, or a sheet name is
 empty, longer than 31 characters, repeated ignoring case, or uses `[ ] : * ? / \`.
 
 Uses only the standard library, so it needs no extra.
+
+### Reading tables
+
+`read_xlsx` and `read_csv` turn a file somebody uploads into a list of rows, all
+of the same width. Both are written for files from outside: the limits are
+checked while reading, before the whole content is in memory.
+
+```python
+from persistence_kit.excel import TableReadError, TableTooLargeError, read_csv, read_xlsx
+
+data = await media.read_upload(file)
+try:
+    rows = read_xlsx(data, max_rows=10_000)
+except TableTooLargeError:
+    ...
+except TableReadError:
+    ...
+```
+
+`rows[0]` is row 1 of the file: blank rows keep their place, and the rows and
+columns left blank at the end are dropped. A table without data is `[]`. Both
+functions work in memory and take processor time, so in an async app call them
+with `asyncio.to_thread`.
+
+`read_xlsx(data, *, max_rows, max_columns=60, max_uncompressed_bytes=64 MiB)`
+reads the first visible sheet that has data:
+
+- A date is a `date` or a `datetime` according to the number format of the cell,
+  in both date systems of Excel (1900 and 1904). A cell with only a time is its
+  text, `10:30`. An elapsed time such as `[h]:mm` stays a number.
+- A whole number is an `int`, so a phone kept as a number is `3005550134` and
+  never `3005550134.0` nor `3.005550134E9`.
+- Shared, inline and formatted texts are plain `str`.
+- A formula gives the result saved in the file. An error such as `#N/A` is `None`.
+- In merged cells the value is in the first one and the rest are `None`.
+
+`read_csv(data, *, max_rows, max_columns=60)` reads UTF-8 with and without byte
+order mark, UTF-16 and Windows-1252, finds whether the delimiter is a comma, a
+semicolon or a tab, and keeps quoted delimiters and line breaks inside their
+cell. Every value is `str` and a blank one is `""`. The `sep=;` line that Excel
+understands sets the delimiter and is not a row.
+
+`TableReadError` means a damaged file, one with a password, an old `.xls` or
+something else with another name. `TableTooLargeError`, which is also a
+`TableReadError`, means more rows, columns or uncompressed bytes than allowed, or
+a cell beyond the 32,767 characters of Excel. Both are `ValueError`, with messages
+in English for the log, so the app writes its own for the person.
+
+A workbook is a zip with XML inside, so the reader counts the bytes it really
+uncompresses instead of trusting the sizes the zip declares, refuses any XML
+definition (`DOCTYPE`), and only follows references to parts of the same file. It
+never writes to disk.
 
 ## Resilience
 
