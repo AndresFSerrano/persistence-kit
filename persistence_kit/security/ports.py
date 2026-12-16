@@ -7,6 +7,7 @@ if TYPE_CHECKING:
 
 from persistence_kit.security.registration import (
     LoginResult,
+    LoginStart,
     LogoutResult,
     PasswordChangeResult,
     PasswordResetCodeRequestResult,
@@ -17,6 +18,9 @@ from persistence_kit.security.registration import (
     RefreshTokensResult,
     RegistrationResult,
     RoleAssignmentResult,
+    SecondFactorEnrollment,
+    SecondFactorLogin,
+    SecondFactorStatus,
     UserStatusUpdateResult,
 )
 class IdentityProvider(Protocol):
@@ -133,6 +137,53 @@ class IdentityProvider(Protocol):
     ) -> RegisteredUsersPageResult: ...
 
     async def list_all_users(self) -> tuple[RegisteredUserResult, ...]: ...
+
+
+class SecondFactorProvider(IdentityProvider, Protocol):
+    async def start_login(
+        self,
+        *,
+        email: str,
+        password: str,
+        device_token: str | None = None,
+    ) -> LoginStart: ...
+
+    async def start_enrollment(self, *, challenge_token: str) -> SecondFactorEnrollment: ...
+
+    async def confirm_enrollment(
+        self,
+        *,
+        challenge_token: str,
+        code: str,
+        trust_device: bool = False,
+    ) -> SecondFactorLogin: ...
+
+    async def complete_login(
+        self,
+        *,
+        challenge_token: str,
+        code: str,
+        trust_device: bool = False,
+    ) -> SecondFactorLogin: ...
+
+    async def change_own_password(
+        self,
+        *,
+        access_token: str,
+        current_password: str,
+        new_password: str,
+        device_token: str | None = None,
+    ) -> SecondFactorLogin: ...
+
+    async def second_factor_status(self, *, username: str) -> SecondFactorStatus: ...
+
+    async def enrolled_usernames(self, *, usernames: tuple[str, ...]) -> frozenset[str]: ...
+
+    async def renew_recovery_codes(self, *, username: str, code: str) -> tuple[str, ...]: ...
+
+    async def release_second_factor(self, *, username: str, code: str) -> None: ...
+
+    async def reset_second_factor(self, *, username: str) -> bool: ...
 
 
 class TokenVerifier(Protocol):

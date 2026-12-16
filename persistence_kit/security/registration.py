@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from enum import StrEnum
 
 from persistence_kit.api.exceptions import ValidationException
 
@@ -31,6 +32,46 @@ class LoginResult:
     refresh_token: str | None
     expires_in: int | None
     token_type: str | None
+
+
+class SecondFactorStep(StrEnum):
+    ENROLL = "enroll"
+    VERIFY = "verify"
+
+
+@dataclass(frozen=True)
+class LoginChallenge:
+    token: str
+    step: SecondFactorStep
+    expires_in: int
+    device_can_be_trusted: bool
+
+
+@dataclass(frozen=True)
+class LoginStart:
+    login: LoginResult | None = None
+    challenge: LoginChallenge | None = None
+
+
+@dataclass(frozen=True)
+class SecondFactorEnrollment:
+    secret: str
+    uri: str
+
+
+@dataclass(frozen=True)
+class SecondFactorLogin:
+    login: LoginResult
+    recovery_codes: tuple[str, ...] = ()
+    recovery_codes_left: int = 0
+    device_token: str | None = None
+
+
+@dataclass(frozen=True)
+class SecondFactorStatus:
+    enrolled: bool
+    enrolled_at: float | None = None
+    recovery_codes_left: int = 0
 
 
 @dataclass(frozen=True)

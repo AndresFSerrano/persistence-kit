@@ -3,7 +3,7 @@ from functools import lru_cache
 
 from fastapi import HTTPException, status
 
-from persistence_kit.security.ports import IdentityProvider, SessionVerifier, TokenVerifier
+from persistence_kit.security.ports import IdentityProvider, SecondFactorProvider, SessionVerifier, TokenVerifier
 from persistence_kit.settings import (
     DEFAULT_MEMORY_JWT_ISSUER,
     DEFAULT_MEMORY_JWT_SECRET,
@@ -17,6 +17,7 @@ from persistence_kit.security.ports import KeyProvider
 MEMORY_JWT_SECRET = DEFAULT_MEMORY_JWT_SECRET
 MEMORY_JWT_ISSUER = DEFAULT_MEMORY_JWT_ISSUER
 MEMORY_JWT_TTL_SECONDS = DEFAULT_MEMORY_JWT_TTL_SECONDS
+SECOND_FACTOR_CACHE_NAME = "second-factor"
 
 
 def _normalized_seed_roles(seed_role_codes: Iterable[str]) -> tuple[str, ...]:
@@ -108,6 +109,29 @@ def _identity_provider_cached(
     )
 
 
+def _identity_parts(mail_reset_enabled: bool) -> dict[str, object]:
+    from persistence_kit.repository_factory import get_repo
+    from persistence_kit.security.identity_records import (
+        IDENTITY_REFRESH_TOKEN_KEY,
+        IDENTITY_RESET_CODE_KEY,
+        IDENTITY_USER_KEY,
+        ensure_identity_entities_registered,
+    )
+
+    ensure_identity_entities_registered()
+    mail_sender = None
+    if mail_reset_enabled:
+        from persistence_kit.mail.factory import get_mail_sender
+
+        mail_sender = get_mail_sender()
+    return {
+        "users": get_repo(IDENTITY_USER_KEY),
+        "refresh_tokens": get_repo(IDENTITY_REFRESH_TOKEN_KEY),
+        "reset_codes": get_repo(IDENTITY_RESET_CODE_KEY),
+        "mail_sender": mail_sender,
+    }
+
+
 @lru_cache
 def _repository_identity_provider(
     secret: str,
@@ -121,25 +145,10 @@ def _repository_identity_provider(
     mail_reset_enabled: bool,
     session_cache_seconds: float = 5.0,
 ) -> IdentityProvider:
-    from persistence_kit.repository_factory import get_repo
-    from persistence_kit.security.identity_records import (
-        IDENTITY_REFRESH_TOKEN_KEY,
-        IDENTITY_RESET_CODE_KEY,
-        IDENTITY_USER_KEY,
-        ensure_identity_entities_registered,
-    )
     from persistence_kit.security.providers.repository_identity_provider import RepositoryIdentityProvider
 
-    ensure_identity_entities_registered()
-    mail_sender = None
-    if mail_reset_enabled:
-        from persistence_kit.mail.factory import get_mail_sender
-
-        mail_sender = get_mail_sender()
     return RepositoryIdentityProvider(
-        users=get_repo(IDENTITY_USER_KEY),
-        refresh_tokens=get_repo(IDENTITY_REFRESH_TOKEN_KEY),
-        reset_codes=get_repo(IDENTITY_RESET_CODE_KEY),
+        **_identity_parts(mail_reset_enabled),
         jwt_secret=secret,
         jwt_issuer=issuer,
         access_ttl_seconds=access_ttl_seconds,
@@ -148,8 +157,57 @@ def _repository_identity_provider(
         lockout_seconds=lockout_seconds,
         reset_code_ttl_seconds=reset_code_ttl_seconds,
         password_min_length=password_min_length,
-        mail_sender=mail_sender,
         session_cache_seconds=session_cache_seconds,
+    )
+
+
+@lru_cache
+def _second_factor_identity_provider(
+    secret: str,
+    issuer: str,
+    access_ttl_seconds: int,
+    refresh_ttl_seconds: int,
+    lockout_attempts: int,
+    lockout_seconds: int,
+    reset_code_ttl_seconds: int,
+    password_min_length: int,
+    mail_reset_enabled: bool,
+    session_cache_seconds: float,
+    sealing_secret: str,
+    second_factor_issuer: str,
+    challenge_seconds: int,
+    trusted_device_seconds: int,
+    trusted_device_excluded_roles: tuple[str, ...],
+) -> SecondFactorProvider:
+    from persistence_kit.cache.factory import get_cache
+    from persistence_kit.repository_factory import get_repo
+    from persistence_kit.security.identity_records import (
+        IDENTITY_SECOND_FACTOR_KEY,
+        IDENTITY_TRUSTED_DEVICE_KEY,
+        ensure_second_factor_entities_registered,
+    )
+    from persistence_kit.security.providers.second_factor_identity_provider import SecondFactorIdentityProvider
+
+    ensure_second_factor_entities_registered()
+    return SecondFactorIdentityProvider(
+        **_identity_parts(mail_reset_enabled),
+        second_factors=get_repo(IDENTITY_SECOND_FACTOR_KEY),
+        trusted_devices=get_repo(IDENTITY_TRUSTED_DEVICE_KEY),
+        cache=get_cache(SECOND_FACTOR_CACHE_NAME),
+        jwt_secret=secret,
+        jwt_issuer=issuer,
+        access_ttl_seconds=access_ttl_seconds,
+        refresh_ttl_seconds=refresh_ttl_seconds,
+        lockout_attempts=lockout_attempts,
+        lockout_seconds=lockout_seconds,
+        reset_code_ttl_seconds=reset_code_ttl_seconds,
+        password_min_length=password_min_length,
+        session_cache_seconds=session_cache_seconds,
+        sealing_secret=sealing_secret,
+        second_factor_issuer=second_factor_issuer,
+        challenge_seconds=challenge_seconds,
+        trusted_device_seconds=trusted_device_seconds,
+        trusted_device_excluded_roles=trusted_device_excluded_roles,
     )
 
 
@@ -163,20 +221,42 @@ def _identity_secret(settings: PersistenceKitSettings) -> str:
     return secret
 
 
+def _repository_identity_options(settings: PersistenceKitSettings) -> tuple:
+    return (
+        _identity_secret(settings),
+        settings.identity_jwt_issuer,
+        settings.identity_access_ttl_seconds,
+        settings.identity_refresh_ttl_seconds,
+        settings.identity_lockout_attempts,
+        settings.identity_lockout_seconds,
+        settings.identity_reset_code_ttl_seconds,
+        settings.identity_password_min_length,
+        settings.identity_mail_reset_enabled,
+        settings.identity_session_cache_seconds,
+    )
+
+
+def get_second_factor_provider(settings: PersistenceKitSettings) -> SecondFactorProvider:
+    if settings.auth_provider != AuthProvider.REPOSITORY or not settings.identity_second_factor_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Falta configuracion IDENTITY_SECOND_FACTOR_ENABLED con AUTH_PROVIDER=repository.",
+        )
+    return _second_factor_identity_provider(
+        *_repository_identity_options(settings),
+        settings.identity_second_factor_secret or "",
+        settings.identity_second_factor_issuer,
+        settings.identity_second_factor_challenge_seconds,
+        settings.identity_trusted_device_seconds,
+        settings.identity_trusted_device_excluded_roles,
+    )
+
+
 def get_identity_provider(settings: PersistenceKitSettings) -> IdentityProvider:
     if settings.auth_provider == AuthProvider.REPOSITORY:
-        return _repository_identity_provider(
-            _identity_secret(settings),
-            settings.identity_jwt_issuer,
-            settings.identity_access_ttl_seconds,
-            settings.identity_refresh_ttl_seconds,
-            settings.identity_lockout_attempts,
-            settings.identity_lockout_seconds,
-            settings.identity_reset_code_ttl_seconds,
-            settings.identity_password_min_length,
-            settings.identity_mail_reset_enabled,
-            settings.identity_session_cache_seconds,
-        )
+        if settings.identity_second_factor_enabled:
+            return get_second_factor_provider(settings)
+        return _repository_identity_provider(*_repository_identity_options(settings))
     return _identity_provider_cached(
         settings.auth_provider.value,
         settings.aws_region,
