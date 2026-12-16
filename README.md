@@ -190,6 +190,26 @@ page[0]
   criteria on a field of a relation, such as `"rule.owner_id"`: filter by the
   ids of the related rows instead.
 
+## Writing many rows
+
+`add_many(entities)`, `update_many(entities)` and `delete_many(ids)` write a
+batch in one call:
+
+```python
+await clients.add_many(new_clients)
+await clients.update_many(changed_clients)
+await clients.delete_many([client.id for client in removed_clients])
+```
+
+- Postgres and SQLite receive the batch whole, in one connection: either every
+  row is written or none is. `delete_many` goes in groups of 1,000 ids.
+- Memory, MongoDB and DynamoDB write one row at a time, so a failure halfway
+  leaves the rows already written (memory undoes them inside `transaction()`).
+- An empty list does nothing. `update_many` writes every column of each entity,
+  like `update`.
+- A repository of your own that extends `Repository` gets the three without
+  writing them: they call `add`, `update` and `delete` row by row.
+
 ## Transactions
 
 Each repository call commits on its own. When several writes have to succeed or
