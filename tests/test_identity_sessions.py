@@ -581,6 +581,8 @@ def test_only_the_providers_with_sessions_say_so(clock):
 async def sqlite_backend(tmp_path, monkeypatch):
     monkeypatch.setenv("REPO_DATABASE", Database.SQLITE.value)
     monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "identity.db"))
+    monkeypatch.setitem(ENTITY_CONFIG, IDENTITY_SESSION_KEY, None)
+    del ENTITY_CONFIG[IDENTITY_SESSION_KEY]
     ensure_identity_entities_registered()
     ensure_second_factor_entities_registered()
     ensure_session_entities_registered()
