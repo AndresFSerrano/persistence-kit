@@ -8,7 +8,7 @@ try:
 except ImportError:
     from typing_extensions import override
 
-from sqlalchemy import Table, select, insert, update as sql_update, delete as sql_delete, Index, and_, or_, func, distinct, String, cast, literal_column
+from sqlalchemy import Table, select, insert, update as sql_update, delete as sql_delete, Index, and_, or_, func, distinct, String, cast, literal_column, bindparam
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from persistence_kit.contracts.repository import Repository
@@ -42,6 +42,8 @@ T = TypeVar("T")
 TId = TypeVar("TId", bound=Hashable)
 _ACCENTED_CHARS = "ÁÀÄÂÃáàäâãÉÈËÊéèëêÍÌÏÎíìïîÓÒÖÔÕóòöôõÚÙÜÛúùüûÑñÇç"
 _PLAIN_CHARS = "AAAAAaaaaaEEEEeeeeIIIIiiiiOOOOOoooooUUUUuuuuNnCc"
+_DELETE_BATCH = 1000
+_ROW_ID = "batch_row_id"
 
 
 class SqlAlchemyEntityMapper(Protocol[T, TId]):
@@ -357,6 +359,16 @@ class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
             await conn.execute(insert(table).values(row))
 
     @override
+    async def add_many(self, entities: Sequence[T]) -> None:
+        if not entities:
+            return
+        await self._ensure_indexes()
+        id_column = self._mapper.id_column()
+        rows = [{**self._mapper.to_row(entity), id_column: self._mapper.id_of(entity)} for entity in entities]
+        async with _connect(self._engine) as conn:
+            await conn.execute(insert(self._mapper.table()), rows)
+
+    @override
     async def get(self, entity_id: TId, *, for_update: bool = False) -> Optional[T]:
         if for_update:
             require_transaction()
@@ -410,6 +422,28 @@ class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
             await conn.execute(stmt)
 
     @override
+    async def update_many(self, entities: Sequence[T]) -> None:
+        if not entities:
+            return
+        await self._ensure_indexes()
+        table = self._mapper.table()
+        id_column = self._mapper.id_column()
+        names = [name for name in self._mapper.to_row(entities[0]) if name != id_column]
+        if not names:
+            return
+        stmt = (
+            sql_update(table)
+            .where(table.c[id_column] == bindparam(_ROW_ID))
+            .values({name: bindparam(f"batch_{name}") for name in names})
+        )
+        rows = []
+        for entity in entities:
+            row = self._mapper.to_row(entity)
+            rows.append({_ROW_ID: self._mapper.id_of(entity), **{f"batch_{name}": row[name] for name in names}})
+        async with _connect(self._engine) as conn:
+            await conn.execute(stmt, rows)
+
+    @override
     async def delete(self, entity_id: TId) -> None:
         await self._ensure_indexes()
         table = self._mapper.table()
@@ -417,6 +451,18 @@ class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
         stmt = sql_delete(table).where(id_col == entity_id)
         async with _connect(self._engine) as conn:
             await conn.execute(stmt)
+
+    @override
+    async def delete_many(self, entity_ids: Sequence[TId]) -> None:
+        if not entity_ids:
+            return
+        await self._ensure_indexes()
+        table = self._mapper.table()
+        id_col = table.c[self._mapper.id_column()]
+        async with _connect(self._engine) as conn:
+            for start in range(0, len(entity_ids), _DELETE_BATCH):
+                batch = list(entity_ids[start : start + _DELETE_BATCH])
+                await conn.execute(sql_delete(table).where(id_col.in_(batch)))
 
     @override
     async def get_by_index(self, index: str, value: Hashable) -> Optional[T]:

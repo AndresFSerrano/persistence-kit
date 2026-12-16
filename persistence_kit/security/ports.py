@@ -1,5 +1,5 @@
 import base64
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
@@ -9,6 +9,7 @@ from persistence_kit.security.registration import (
     LoginResult,
     LoginStart,
     LogoutResult,
+    OpenSession,
     PasswordChangeResult,
     PasswordResetCodeRequestResult,
     PasswordResetConfirmResult,
@@ -21,6 +22,7 @@ from persistence_kit.security.registration import (
     SecondFactorEnrollment,
     SecondFactorLogin,
     SecondFactorStatus,
+    SessionOrigin,
     UserStatusUpdateResult,
 )
 class IdentityProvider(Protocol):
@@ -139,15 +141,38 @@ class IdentityProvider(Protocol):
     async def list_all_users(self) -> tuple[RegisteredUserResult, ...]: ...
 
 
-class SecondFactorProvider(IdentityProvider, Protocol):
+@runtime_checkable
+class SessionProvider(IdentityProvider, Protocol):
     async def start_login(
         self,
         *,
         email: str,
         password: str,
         device_token: str | None = None,
+        origin: SessionOrigin | None = None,
+        session_token: str | None = None,
     ) -> LoginStart: ...
 
+    async def replace_session(self, *, challenge_token: str) -> SecondFactorLogin: ...
+
+    async def change_own_password(
+        self,
+        *,
+        access_token: str,
+        current_password: str,
+        new_password: str,
+        device_token: str | None = None,
+        origin: SessionOrigin | None = None,
+    ) -> SecondFactorLogin: ...
+
+    async def list_sessions(self, *, username: str) -> tuple[OpenSession, ...]: ...
+
+    async def close_session(self, *, username: str, session_id: str) -> bool: ...
+
+    def check_new_password(self, *, password: str) -> None: ...
+
+
+class SecondFactorProvider(SessionProvider, Protocol):
     async def start_enrollment(self, *, challenge_token: str) -> SecondFactorEnrollment: ...
 
     async def confirm_enrollment(
@@ -164,15 +189,6 @@ class SecondFactorProvider(IdentityProvider, Protocol):
         challenge_token: str,
         code: str,
         trust_device: bool = False,
-    ) -> SecondFactorLogin: ...
-
-    async def change_own_password(
-        self,
-        *,
-        access_token: str,
-        current_password: str,
-        new_password: str,
-        device_token: str | None = None,
     ) -> SecondFactorLogin: ...
 
     async def second_factor_status(self, *, username: str) -> SecondFactorStatus: ...

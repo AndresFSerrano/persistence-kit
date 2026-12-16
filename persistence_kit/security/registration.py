@@ -37,6 +37,36 @@ class LoginResult:
 class SecondFactorStep(StrEnum):
     ENROLL = "enroll"
     VERIFY = "verify"
+    SESSION = "session"
+
+
+@dataclass(frozen=True)
+class SessionOrigin:
+    """Where a session is opened from. `kind` is a word of the application, such as phone."""
+
+    kind: str
+    device: str
+    place: str | None = None
+
+
+@dataclass(frozen=True)
+class OpenSession:
+    session_id: str
+    kind: str
+    device: str
+    place: str | None
+    started_at: float
+    last_used_at: float
+    ends_at: float | None = None
+
+
+@dataclass(frozen=True)
+class SessionReplacement:
+    """The session that has to close for a new one from `origin`, and the ones that stay open."""
+
+    origin: SessionOrigin
+    closing: OpenSession
+    staying: tuple[OpenSession, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -45,6 +75,7 @@ class LoginChallenge:
     step: SecondFactorStep
     expires_in: int
     device_can_be_trusted: bool
+    replacement: SessionReplacement | None = None
 
 
 @dataclass(frozen=True)
@@ -61,10 +92,13 @@ class SecondFactorEnrollment:
 
 @dataclass(frozen=True)
 class SecondFactorLogin:
-    login: LoginResult
+    """The session, or the `challenge` still to solve when the limit of sessions is full."""
+
+    login: LoginResult | None = None
     recovery_codes: tuple[str, ...] = ()
     recovery_codes_left: int = 0
     device_token: str | None = None
+    challenge: LoginChallenge | None = None
 
 
 @dataclass(frozen=True)

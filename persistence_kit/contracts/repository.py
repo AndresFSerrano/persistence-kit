@@ -19,6 +19,9 @@ class Repository(ABC, Generic[T, TId]):
     also when nothing matches. Groups are ordered by `sort_by` (a grouped field, a summed field
     or `row_count`) and then by the `group_by` fields, all in the `sort_desc` direction and
     with nulls as the smallest value. `count_groups` is the number of groups before paging.
+
+    `add_many`, `update_many` and `delete_many` write a batch. The relational repositories send
+    each batch as a whole; the others write one row at a time.
     """
 
     @abstractmethod
@@ -42,6 +45,18 @@ class Repository(ABC, Generic[T, TId]):
 
     @abstractmethod
     async def delete(self, entity_id: TId) -> None: ...
+
+    async def add_many(self, entities: Sequence[T]) -> None:
+        for entity in entities:
+            await self.add(entity)
+
+    async def update_many(self, entities: Sequence[T]) -> None:
+        for entity in entities:
+            await self.update(entity)
+
+    async def delete_many(self, entity_ids: Sequence[TId]) -> None:
+        for entity_id in entity_ids:
+            await self.delete(entity_id)
 
     @abstractmethod
     async def get_by_index(self, index: str, value: Hashable) -> Optional[T]: ...

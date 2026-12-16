@@ -190,6 +190,26 @@ page[0]
   criteria on a field of a relation, such as `"rule.owner_id"`: filter by the
   ids of the related rows instead.
 
+## Writing many rows
+
+`add_many(entities)`, `update_many(entities)` and `delete_many(ids)` write a
+batch in one call:
+
+```python
+await clients.add_many(new_clients)
+await clients.update_many(changed_clients)
+await clients.delete_many([client.id for client in removed_clients])
+```
+
+- Postgres and SQLite receive the batch whole, in one connection: either every
+  row is written or none is. `delete_many` goes in groups of 1,000 ids.
+- Memory, MongoDB and DynamoDB write one row at a time, so a failure halfway
+  leaves the rows already written (memory undoes them inside `transaction()`).
+- An empty list does nothing. `update_many` writes every column of each entity,
+  like `update`.
+- A repository of your own that extends `Repository` gets the three without
+  writing them: they call `add`, `update` and `delete` row by row.
+
 ## Transactions
 
 Each repository call commits on its own. When several writes have to succeed or
@@ -291,7 +311,7 @@ add, not an obscure `ImportError`.
 | `restclient/` | HTTP client with pluggable auth, endpoint resolution, retries and DTO decoding |
 | `cache/` | Key-value cache with TTL and atomic counters: memory, Mongo or DynamoDB |
 | `mail/` | Outbound mail through an SMTP relay, with templates that live in the app |
-| `excel/` | `.xlsx` workbooks with several sheets, real dates and columns sized to their content |
+| `excel/` | Writes `.xlsx` workbooks with several sheets and real dates, and reads the tables of an `.xlsx` or a CSV |
 | `resilience/` | Circuit breaker, shared by anything that calls out |
 | `api/` | Reusable FastAPI pieces: error handlers, pagination, rate limiting, encrypted routes |
 | `bootstrap/` | Startup helpers, configuration registry, seed orchestration |
@@ -358,9 +378,12 @@ for any type:
   passes as `audio/ogg` or `audio/opus`, an M4A as `audio/mp4` or `video/mp4`, a
   `.docx` as `application/zip`. Synonyms such as `image/jpg` or `audio/x-wav` are
   resolved with `CONTENT_ALIASES`.
-- Text types (`text/*`, JSON, XML, YAML, CSV and any `+json` or `+xml` type) must
-  be valid UTF-8 without NUL bytes. A CSV saved by Excel in Windows-1252 is
-  rejected; ask for UTF-8 or turn the check off for that storage.
+- Text types (`text/*`, JSON, XML, YAML and any `+json` or `+xml` type) must be
+  valid UTF-8 without NUL bytes.
+- A CSV (`text/csv` or `application/csv`) may also be UTF-16 with its byte order
+  mark or Windows-1252, the other two encodings Excel saves. NUL bytes outside
+  UTF-16 and control characters are rejected, so a binary renamed to `.csv` does
+  not pass. Windows-1252 is accepted since 3.36.0.
 - Any other type that nothing above recognizes, such as `application/octet-stream`
   or a custom `application/x-...`, is rejected, because its content cannot be
   checked: "No es posible comprobar el contenido de un archivo de tipo ...". Since
@@ -635,7 +658,16 @@ looked up by user and by session.
   `request_password_reset_code(login=...)` mails a single-use code through
   `get_mail_sender()` and `confirm_password_reset(...)` takes it. The code is stored
   hashed, lasts `IDENTITY_RESET_CODE_TTL_SECONDS` and dies after 5 wrong tries. The
-  answer is the same whether the user exists or not.
+  answer is the same whether the user exists or not. The password is checked before the
+  code, so a short one spends neither the code nor a try.
+- **Codes of digits:** `IDENTITY_RESET_CODE_DIGITS` (6 to 10) mails a number to type instead of
+  the long code; spaces are ignored when it comes back. Only a digest keyed with
+  `IDENTITY_JWT_SECRET` is stored, and the tries are counted in `get_cache("second-factor")`
+  before comparing, so guesses sent at once do not get past five and an unknown email spends
+  the same work. With several replicas that cache has to be shared.
+- **Your own message:** `get_identity_provider(settings, reset_mail=compose)` sends the
+  `MailMessage` that `compose(email, code, minutes)` returns instead of the plain text of the
+  kit. `mailer.compose(...)` of the [mail](#mail) section fits inside.
 - **New users** start disabled, as with the other providers. The username is the
   email in lower case. Passwords need `IDENTITY_PASSWORD_MIN_LENGTH` characters (10).
 
@@ -694,6 +726,54 @@ else:
 It adds the repositories `identity_second_factor` and `identity_trusted_device`, registered
 only when it is enabled; call `register_second_factor_entities()` in your
 `register_defaults()` to have them in your migrations.
+
+### Sessions with a device, a limit and an end
+
+Optional, for the `repository` provider with or without the second factor. An application that
+does not use it keeps working as before and gets no new table.
+
+```python
+from persistence_kit.security import SecondFactorStep, SessionOrigin
+
+start = await identity.start_login(
+    email=email,
+    password=password,
+    origin=SessionOrigin(kind="computer", device="Chrome en Windows", place="Medellín, Colombia"),
+    session_token=refresh_cookie,
+)
+if start.challenge is not None and start.challenge.step is SecondFactorStep.SESSION:
+    show(start.challenge.replacement.closing, start.challenge.replacement.staying)
+    done = await identity.replace_session(challenge_token=start.challenge.token)
+```
+
+- **What is kept:** one `IdentitySession` per session opened with an `origin`: its `kind` (a word
+  of your application), the device, the place, when it started, when it was last renewed and when it
+  ends. `start_login`, `authenticate_user` and `change_own_password` take the `origin`; the steps of
+  the second factor remember the one given at the start, in `get_cache("second-factor")`.
+- **Limit:** `IDENTITY_SESSIONS_PER_KIND` sessions of each kind (`0`, no limit). When it is full
+  nothing opens: after the password, and after the code if there is one, the answer is a challenge
+  with the step `session`, the session to close (the idlest) and the ones that stay. In
+  `complete_login` it comes in `challenge`, with `login` empty. `replace_session` closes it and
+  opens the new one; it serves once, expires like the other steps and works if the other session
+  had already closed. `authenticate_user` answers 403 `SESSION_REPLACEMENT_REQUIRED` instead.
+- **Two logins at once** do not go over the limit: each one records its session and then closes the
+  spare ones, from the idlest.
+- **Same browser:** with its refresh token in `session_token`, the session it already had is
+  replaced without asking. Linking the authenticator app for the first time does not ask either,
+  because that answer has to show the recovery codes.
+- **End:** `IDENTITY_SESSION_MAX_SECONDS` after it opened (`0`, never), however much it is renewed.
+  Each refresh token expires at the earlier of that moment and `IDENTITY_REFRESH_TTL_SECONDS`.
+- **List and close:** `list_sessions(username=...)` gives the open ones, last used first, and
+  `close_session(username=..., session_id=...)` answers `False` for one that is not theirs. The `sid`
+  claim of the access token says which one is the current. Closing cuts the access within
+  `IDENTITY_SESSION_CACHE_SECONDS`.
+- Logging out, disabling or deleting the user and changing or resetting the password delete the
+  records too. Sessions opened without an `origin` are neither listed nor counted.
+
+It adds the repository `identity_session`, registered when either setting is on; call
+`register_session_entities()` in your `register_defaults()` to have it in your migrations, or to list
+sessions with both settings off. `isinstance(identity, SessionProvider)` says whether a provider
+has all this: Cognito and memory do not.
 
 ### Auth rate limit
 
@@ -1028,6 +1108,58 @@ empty, longer than 31 characters, repeated ignoring case, or uses `[ ] : * ? / \
 
 Uses only the standard library, so it needs no extra.
 
+### Reading tables
+
+`read_xlsx` and `read_csv` turn a file somebody uploads into a list of rows, all
+of the same width. Both are written for files from outside: the limits are
+checked while reading, before the whole content is in memory.
+
+```python
+from persistence_kit.excel import TableReadError, TableTooLargeError, read_csv, read_xlsx
+
+data = await media.read_upload(file)
+try:
+    rows = read_xlsx(data, max_rows=10_000)
+except TableTooLargeError:
+    ...
+except TableReadError:
+    ...
+```
+
+`rows[0]` is row 1 of the file: blank rows keep their place, and the rows and
+columns left blank at the end are dropped. A table without data is `[]`. Both
+functions work in memory and take processor time, so in an async app call them
+with `asyncio.to_thread`.
+
+`read_xlsx(data, *, max_rows, max_columns=60, max_uncompressed_bytes=64 MiB)`
+reads the first visible sheet that has data:
+
+- A date is a `date` or a `datetime` according to the number format of the cell,
+  in both date systems of Excel (1900 and 1904). A cell with only a time is its
+  text, `10:30`. An elapsed time such as `[h]:mm` stays a number.
+- A whole number is an `int`, so a phone kept as a number is `3005550134` and
+  never `3005550134.0` nor `3.005550134E9`.
+- Shared, inline and formatted texts are plain `str`.
+- A formula gives the result saved in the file. An error such as `#N/A` is `None`.
+- In merged cells the value is in the first one and the rest are `None`.
+
+`read_csv(data, *, max_rows, max_columns=60)` reads UTF-8 with and without byte
+order mark, UTF-16 and Windows-1252, finds whether the delimiter is a comma, a
+semicolon or a tab, and keeps quoted delimiters and line breaks inside their
+cell. Every value is `str` and a blank one is `""`. The `sep=;` line that Excel
+understands sets the delimiter and is not a row.
+
+`TableReadError` means a damaged file, one with a password, an old `.xls` or
+something else with another name. `TableTooLargeError`, which is also a
+`TableReadError`, means more rows, columns or uncompressed bytes than allowed, or
+a cell beyond the 32,767 characters of Excel. Both are `ValueError`, with messages
+in English for the log, so the app writes its own for the person.
+
+A workbook is a zip with XML inside, so the reader counts the bytes it really
+uncompresses instead of trusting the sizes the zip declares, refuses any XML
+definition (`DOCTYPE`), and only follows references to parts of the same file. It
+never writes to disk.
+
 ## Resilience
 
 `CircuitBreaker` is domain-agnostic and shared by anything that calls out: after
@@ -1081,6 +1213,8 @@ changes in the environment.
 | `IDENTITY_JWT_SECRET`, `IDENTITY_JWT_ISSUER` | Signing secret (at least 32 characters, required by `repository`) and issuer of its tokens |
 | `IDENTITY_ACCESS_TTL_SECONDS`, `IDENTITY_REFRESH_TTL_SECONDS` | Life of the access token (`900`) and of the refresh token (`1209600`, 14 days) |
 | `IDENTITY_LOCKOUT_ATTEMPTS`, `IDENTITY_LOCKOUT_SECONDS` | Wrong passwords in a row before the account locks (`5`, `0` turns it off) and how long it stays locked (`900`) |
+| `IDENTITY_RESET_CODE_DIGITS` | Digits of the mailed reset code, `6` to `10`; `0` (default) sends the long code |
+| `IDENTITY_SESSIONS_PER_KIND`, `IDENTITY_SESSION_MAX_SECONDS` | Open sessions allowed per kind of device and how long a session can last however much it is used; `0` (default) turns each one off |
 | `IDENTITY_PASSWORD_MIN_LENGTH` | Shortest password accepted, `10` by default |
 | `IDENTITY_MAIL_RESET_ENABLED`, `IDENTITY_RESET_CODE_TTL_SECONDS` | Mail the reset code through `MAIL_BACKEND` (`false` by default) and how long it lasts (`900`) |
 | `IDENTITY_SECOND_FACTOR_ENABLED`, `IDENTITY_SECOND_FACTOR_SECRET` | Ask for a TOTP code after the password (`false` by default, needs `AUTH_PROVIDER=repository`) and the secret that seals its keys (at least 32 characters) |

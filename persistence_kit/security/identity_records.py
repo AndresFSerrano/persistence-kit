@@ -8,6 +8,7 @@ IDENTITY_REFRESH_TOKEN_KEY = "identity_refresh_token"
 IDENTITY_RESET_CODE_KEY = "identity_reset_code"
 IDENTITY_SECOND_FACTOR_KEY = "identity_second_factor"
 IDENTITY_TRUSTED_DEVICE_KEY = "identity_trusted_device"
+IDENTITY_SESSION_KEY = "identity_session"
 
 
 @dataclass(slots=True)
@@ -68,6 +69,19 @@ class IdentityTrustedDevice:
     id: UUID = field(default_factory=uuid4)
 
 
+@dataclass(slots=True)
+class IdentitySession:
+    session_id: str
+    username: str
+    kind: str
+    device: str
+    started_at: float
+    last_used_at: float
+    place: str | None = None
+    ends_at: float | None = None
+    id: UUID = field(default_factory=uuid4)
+
+
 def register_identity_entities() -> None:
     register_entity(
         IDENTITY_USER_KEY,
@@ -114,6 +128,23 @@ def register_second_factor_entities() -> None:
             "indexes": {"by_username": ["username"]},
         },
     )
+
+
+def register_session_entities() -> None:
+    register_entity(
+        IDENTITY_SESSION_KEY,
+        {
+            "entity": IdentitySession,
+            "collection": "identity_sessions",
+            "unique": {"session_id": "session_id"},
+            "indexes": {"by_username": ["username"]},
+        },
+    )
+
+
+def ensure_session_entities_registered() -> None:
+    if IDENTITY_SESSION_KEY not in ENTITY_CONFIG:
+        register_session_entities()
 
 
 def ensure_second_factor_entities_registered() -> None:
