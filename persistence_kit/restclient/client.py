@@ -23,7 +23,7 @@ from persistence_kit.restclient.mapping import ModelMappingMixin
 from persistence_kit.restclient.payload import prepare_request
 from persistence_kit.restclient.resolver import StaticEndpointResolver
 from persistence_kit.restclient.retry import RetryPolicy
-from persistence_kit.restclient.tracing import traced_call
+from persistence_kit.restclient.tracing import propagate_context, traced_call
 
 
 class HttpxRestClient(ModelMappingMixin):
@@ -93,6 +93,7 @@ class HttpxRestClient(ModelMappingMixin):
         request = await self._auth.apply(request)
 
         with traced_call(self.name, request.method, request.url) as call:
+            propagate_context(request.headers)
             response, attempts = await self._exchange(request)
             call.record(response.status_code, attempts)
             if self._config.raise_for_status and not response.is_success:

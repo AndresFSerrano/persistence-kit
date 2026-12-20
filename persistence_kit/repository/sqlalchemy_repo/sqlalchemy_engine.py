@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from persistence_kit.settings.constants import Database
 from persistence_kit.settings.repo_settings import RepoSettings
+from persistence_kit.telemetry.tracing import trace_engine
 
 
 def _translate(value, source, target):
@@ -35,7 +36,7 @@ def _sqlite_engine(settings: RepoSettings) -> AsyncEngine:
         )
     engine = create_async_engine(f"sqlite+aiosqlite:///{settings.sqlite_path}", future=True)
     event.listen(engine.sync_engine, "connect", _register_postgres_functions)
-    return engine
+    return trace_engine(engine)
 
 
 @lru_cache
@@ -49,4 +50,4 @@ def get_engine(database: Database = Database.POSTGRES) -> AsyncEngine:
     kwargs: dict = {"future": True, "pool_pre_ping": True}
     if getattr(s, "postgres_ssl", False):
         kwargs["connect_args"] = {"ssl": "require"}
-    return create_async_engine(url, **kwargs)
+    return trace_engine(create_async_engine(url, **kwargs))

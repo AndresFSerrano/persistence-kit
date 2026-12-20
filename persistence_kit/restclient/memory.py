@@ -13,7 +13,7 @@ from persistence_kit.restclient.contracts import (
 from persistence_kit.restclient.errors import RestHTTPError
 from persistence_kit.restclient.mapping import ModelMappingMixin
 from persistence_kit.restclient.payload import prepare_request
-from persistence_kit.restclient.tracing import traced_call
+from persistence_kit.restclient.tracing import propagate_context, traced_call
 
 Handler = Callable[[RestRequest], RestResponse]
 
@@ -104,6 +104,7 @@ class MemoryRestClient(ModelMappingMixin):
         self.calls.append(request)
 
         with traced_call(self.name, request.method, request.url) as call:
+            propagate_context(request.headers)
             stub = self._stubs.get((method.upper(), service))
             if stub is None:
                 response = RestResponse(

@@ -39,6 +39,15 @@ from .resilience import CircuitBreaker, CircuitOpenError, CircuitState
 from .utils.upsert import dataclass_field_names, upsert_entity
 
 _OPTIONAL_EXPORTS = {
+    "configure_observability": ("persistence_kit.observability", "configure_observability", "observability"),
+    "configure_logging": ("persistence_kit.observability", "configure_logging", "observability"),
+    "record_security_event": ("persistence_kit.observability", "record_security_event", "observability"),
+    "bind_user": ("persistence_kit.observability", "bind_user", "observability"),
+    "bind_session": ("persistence_kit.observability", "bind_session", "observability"),
+    "bind_log_context": ("persistence_kit.observability", "bind_log_context", "observability"),
+    "RequestContextMiddleware": ("persistence_kit.observability", "RequestContextMiddleware", "observability"),
+    "SecretScrubber": ("persistence_kit.observability", "SecretScrubber", "observability"),
+    "PrivateDataScrubber": ("persistence_kit.observability", "PrivateDataScrubber", "observability"),
     "ApiError": ("persistence_kit.api.common", "ApiError", "api"),
     "pagination_params": ("persistence_kit.api.common", "pagination_params", "api"),
     "BaseAPIException": ("persistence_kit.api.exceptions", "BaseAPIException", "api"),
