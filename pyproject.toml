@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "persistence-kit"
-version = "3.36.0"
+version = "3.37.0"
 description = "Reusable persistence and repository toolkit"
 authors = ["Andres Felipe Serrano Barrios <andresfserrano1@gmail.com>"]
 readme = "README.md"
@@ -39,6 +39,11 @@ httpx = {version = ">=0.28.0,<1.0.0", optional = true}
 cryptography = {version = ">=42.0.0", optional = true}
 jinja2 = {version = "^3.1.4", optional = true}
 opentelemetry-api = {version = ">=1.20.0,<2.0.0", optional = true}
+opentelemetry-sdk = {version = ">=1.27.0,<2.0.0", optional = true}
+opentelemetry-exporter-otlp-proto-http = {version = ">=1.27.0,<2.0.0", optional = true}
+opentelemetry-instrumentation-fastapi = {version = ">=0.48b0,<1.0.0", optional = true, allow-prereleases = true}
+opentelemetry-instrumentation-sqlalchemy = {version = ">=0.48b0,<1.0.0", optional = true, allow-prereleases = true}
+opentelemetry-instrumentation-httpx = {version = ">=0.48b0,<1.0.0", optional = true, allow-prereleases = true}
 aiosqlite = {version = ">=0.20.0,<1.0.0", optional = true}
 
 [tool.poetry.extras]
@@ -54,13 +59,13 @@ sqlite = ["aiosqlite"]
 restclient = ["httpx"]
 mail = ["jinja2"]
 tracing = ["opentelemetry-api"]
-testing = ["fastapi", "pyjwt", "python-multipart", "httpx", "cryptography", "jinja2", "opentelemetry-api", "aiosqlite"]
-all = ["fastapi", "boto3", "pyjwt", "python-multipart", "httpx", "cryptography", "jinja2", "opentelemetry-api", "aiosqlite"]
+observability = ["fastapi", "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http", "opentelemetry-instrumentation-fastapi", "opentelemetry-instrumentation-sqlalchemy", "opentelemetry-instrumentation-httpx"]
+testing = ["fastapi", "pyjwt", "python-multipart", "httpx", "cryptography", "jinja2", "aiosqlite", "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http", "opentelemetry-instrumentation-fastapi", "opentelemetry-instrumentation-sqlalchemy", "opentelemetry-instrumentation-httpx"]
+all = ["fastapi", "boto3", "pyjwt", "python-multipart", "httpx", "cryptography", "jinja2", "aiosqlite", "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http", "opentelemetry-instrumentation-fastapi", "opentelemetry-instrumentation-sqlalchemy", "opentelemetry-instrumentation-httpx"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.3.0"
 pytest-asyncio = ">=0.23.0,<2.0.0"
-opentelemetry-sdk = ">=1.20.0,<2.0.0"
 tzdata = ">=2024.1"
 
 [tool.pytest.ini_options]

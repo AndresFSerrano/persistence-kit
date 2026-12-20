@@ -118,6 +118,10 @@ class PersistenceKitSettings(RepoSettings):
     # Observability
     observability_enabled: bool = True
     log_level: str = "INFO"
+    log_format: str = "json"
+    log_actor_key: str = ""
+    environment: str = ""
+    traces_sample_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
     metrics_enabled: bool = True
     metrics_endpoint: str = "/metrics"
     otlp_traces_endpoint: str = "http://tempo:4318/v1/traces"

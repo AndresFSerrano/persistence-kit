@@ -4,13 +4,31 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
+from persistence_kit.telemetry.context import current_transaction_id
+
 try:
-    from opentelemetry import trace
+    from opentelemetry import propagate, trace
     from opentelemetry.trace import SpanKind, Status, StatusCode
 except ImportError:
     trace = None
 
 TRACER_NAME = "persistence_kit.restclient"
+REQUEST_ID_HEADER = "X-Request-ID"
+
+
+def propagate_context(headers: dict[str, str]) -> None:
+    """Add ``X-Request-ID`` (the transaction id) and ``traceparent`` of the current span, unless already set."""
+    present = {name.lower() for name in headers}
+    transaction_id = current_transaction_id()
+    if transaction_id and REQUEST_ID_HEADER.lower() not in present:
+        headers[REQUEST_ID_HEADER] = transaction_id
+    if trace is None:
+        return
+    carrier: dict[str, str] = {}
+    propagate.inject(carrier)
+    for name, value in carrier.items():
+        if name.lower() not in present:
+            headers[name] = value
 
 
 class TracedCall:

@@ -291,7 +291,8 @@ pip install "persistence-kit[api,security,restclient]"
 | `encrypted` | Encrypted request and response payloads | fastapi, cryptography |
 | `mail` | Mail templates rendered with Jinja2 (sending itself needs no extra) | jinja2 |
 | `tracing` | A span for every REST call, inside the request's trace | opentelemetry-api |
-| `testing` | Everything the test suite needs | fastapi, pyjwt, httpx, python-multipart, cryptography, jinja2, opentelemetry-api, aiosqlite |
+| `observability` | Traces of FastAPI, SQLAlchemy and httpx exported over OTLP/HTTP (the logs and the request context need no extra) | fastapi, opentelemetry-sdk, opentelemetry-exporter-otlp-proto-http, opentelemetry-instrumentation-fastapi, -sqlalchemy, -httpx |
+| `testing` | Everything the test suite needs | fastapi, pyjwt, httpx, python-multipart, cryptography, jinja2, aiosqlite and the `observability` packages |
 | `all` | Every optional capability | all of the above |
 
 Importing `persistence_kit` never loads an optional dependency by itself. Ask for
@@ -313,6 +314,7 @@ add, not an obscure `ImportError`.
 | `mail/` | Outbound mail through an SMTP relay, with templates that live in the app |
 | `excel/` | Writes `.xlsx` workbooks with several sheets and real dates, and reads the tables of an `.xlsx` or a CSV |
 | `resilience/` | Circuit breaker, shared by anything that calls out |
+| `observability` | JSON logs with the request context, one access line per request, security events and OpenTelemetry traces (code in `telemetry/`) |
 | `api/` | Reusable FastAPI pieces: error handlers, pagination, rate limiting, encrypted routes |
 | `bootstrap/` | Startup helpers, configuration registry, seed orchestration |
 | `utils/` | Small transversal helpers such as upserts |
@@ -853,6 +855,52 @@ whether every replica shares them, and the keys are SHA-256 digests: the cache
 never holds a username or an address. The lockout follows
 `AUTH_RATE_LIMIT_ENABLED`, off by default in `local`.
 
+### Sealed secrets and key rotation
+
+`SecretSealer` seals short secrets (a TOTP key, a channel token, a phone number) with
+AES-GCM, bound to a `context` such as `"clients:phone:<business_id>"`, so a value copied to
+another row or business does not open.
+
+```python
+from persistence_kit.security import SecretSealer
+
+sealer = SecretSealer(sealing_secret, keys=sealing_keys)
+sealed = sealer.seal(phone, context=f"clients:phone:{business_id}")
+phone = sealer.open(sealed, context=f"clients:phone:{business_id}")
+phone_digest = sealer.digest("phone", phone)
+```
+
+- **One secret:** `SecretSealer(secret)` seals in `v1.<base64>`, as before.
+- **A key ring:** `keys="k2:<secret>,k1:<secret>"` (each secret at least 32 characters, no
+  commas; key ids of letters, digits, `-` and `_`). New values are sealed with the first key
+  as `v2.<kid>.<base64>`. Every `v2` value whose key id is still in the ring opens, and every
+  `v1` value opens with `secret`.
+- **Rotation:** put the new key first, deploy, and run a command that walks the stored values
+  and replaces each one with `sealer.reseal(value, context=...)`; `needs_reseal(value)` says
+  which ones still use an older key or `v1`, and `reseal` returns a current value unchanged.
+  When nothing needs a reseal, drop the old key from the ring.
+- **Blind indexes do not move:** `digest` and `derive` always come from `secret`, never from
+  the ring, so a `phone_digest` column keeps finding its rows through every rotation. That
+  makes `secret` permanent: rotate the ring, not `secret`. Changing `secret` means opening
+  every `v1` value and recomputing every digest.
+
+`SealedKeyVault` is the same for credentials a service stores, such as the keys of a
+channel or a payment provider. It seals with the ring and still opens the JSON envelopes
+written before with `json.dumps(encrypt(plaintext, key))` of
+`persistence_kit.security.encrypted`, given the 32-byte `legacy_key` they used, whatever their
+age; `needs_reseal` reports them, so the same rotation command moves them to the ring.
+
+```python
+from persistence_kit.security import SealedKeyVault, SecretSealer
+
+vault = SealedKeyVault(SecretSealer(secret, keys=keys), legacy_key=old_aes_key, context="channels")
+token = vault.open(stored)
+stored = vault.reseal(stored)
+```
+
+Both raise `SealedSecretError` when a value does not open. They need `cryptography`
+(`[encrypted]`).
+
 ## Encrypted payloads
 
 For data that should not be readable between the browser and your handler, not
@@ -943,6 +991,11 @@ real one in tests.
 
 Base URLs can be overridden per environment with `REST_SERVICE_URLS`, a JSON map
 of service name to URL, without touching the registration.
+
+Every call carries `X-Request-ID` with the transaction id of the request it is made
+from and, with `[tracing]` installed, a `traceparent` of its client span, so the
+service on the other side logs and traces under the same id. A header the caller
+already set is left alone.
 
 With `[tracing]` installed and a tracer provider in the app, every call is a client
 span inside the current trace, named `<METHOD> <path>` (`GET /api/invoices`) and
@@ -1167,6 +1220,98 @@ enough consecutive failures it opens, fails fast with `CircuitOpenError` instead
 of hammering a service that is already down, and closes again after a cooldown.
 `RetryPolicy`, which lives with the REST client, handles the retry side.
 
+## Observability
+
+The logs, traces and request context that SIGA, Store Manager and Turnabela share.
+One call, after the routes and before the app starts:
+
+```python
+from persistence_kit.observability import configure_observability
+
+configure_observability(app, settings)
+```
+
+It does three things:
+
+- **Logs.** Every record goes to stdout as one JSON object (`LOG_FORMAT=text` gives a
+  readable line for a terminal) with `timestamp, level, logger, event, service, version,
+  environment, transaction_id`, the context fields that are set (`session_id, client_ip,
+  username, document, business_id, actor`) and the record's `extra` fields. The uvicorn
+  loggers go through the same handler and its own access log is turned off.
+- **Request context.** `RequestContextMiddleware` wraps the whole app, outside the tracing
+  middleware. The transaction id is the trace id of an incoming `traceparent`, else an
+  `X-Request-ID` that is a UUID, else a new one: 32 hex characters, sent back in
+  `X-Request-ID` and kept in `request.state.transaction_id`. When the request ends it writes
+  one `http_request` line on the `app.request` logger with `method, path, route, status,
+  duration_ms` and `transaction_id`; `route` is the template (`/clients/{client_id}`), or
+  `unmatched` when no route answered, and `status_code` repeats `status` for the SIGA
+  dashboards. 5xx lines are `ERROR`, 4xx `WARNING`. `HEALTHCHECK_PATH` and the docs are not
+  logged.
+- **Traces**, with `[observability]`, when `OBSERVABILITY_ENABLED` is true and
+  `OTLP_TRACES_ENDPOINT` is not empty: a global `TracerProvider` exporting over OTLP/HTTP,
+  sampled at `TRACES_SAMPLE_RATIO` (parent based), whose trace id is the transaction id, so a
+  log line and its trace are found with the same value. FastAPI, httpx and the SQLAlchemy
+  engines of the kit are instrumented; `trace_engine(engine)` adds an engine of your own.
+
+After authenticating, tell the logs who is acting:
+
+```python
+from persistence_kit.observability import bind_log_context, bind_session, record_security_event
+
+bind_log_context(business_id=user.business_id, actor=user.username)
+bind_session(session.id, user.username)
+record_security_event("login_failed")
+```
+
+`bind_log_context` keeps `business_id` and, as `actor`, the first 16 hex characters of
+HMAC-SHA256 of the username keyed by `LOG_ACTOR_KEY`: never the username itself, but always
+the same value for the same person. Without `LOG_ACTOR_KEY` the key is random per process,
+so set it where lines of several replicas or restarts must match. `bind_user` and
+`bind_session` keep the username in clear (the part before `@`), the session and, if given, a
+document, as SIGA does. The context is filled in place, so a value bound in a dependency
+that FastAPI runs in a thread reaches every later line of the request, the access line
+included. Outside a request the bind helpers do nothing.
+
+`record_security_event(event, **fields)` writes a `WARNING` line on the `security` logger
+with `"security_event": event`. The events in use are `login_failed`, `login_locked`,
+`two_factor_failed`, `forbidden`, `rate_limited`, `audit_refused` and `body_decrypt_failed`;
+the dashboards count them in Loki.
+
+For SIGA, `viewer_location=True` reads the city and country of the CloudFront viewer
+headers, and `simulated_location=("Medellín", "CO")` stands in for them locally;
+`client_ip()`, `client_city()` and `client_country()` read them back. The client address is
+the one `TRUSTED_PROXY_HOPS` proxies saw. `request_context=False` leaves the middleware
+out for an app that adds `RequestContextMiddleware` itself, but `app.add_middleware` puts it
+inside the tracing middleware, which current OpenTelemetry versions always place outermost;
+there the server span starts before the context exists and the trace id matches the
+transaction id only when the request brings a `traceparent`. Prefer the default.
+
+### What a log line may say
+
+A scrubber runs on the message, every extra field and the traceback of each line.
+
+- `SecretScrubber`, the default, replaces JWTs with `[token]`, the value of
+  `password=`/`clave:` pairs and the fields `password, clave, token, access_token,
+  refresh_token, authorization, x-encrypted-key` with `***`, and keeps only the last four
+  characters of `document, documento, cedula`.
+- `PrivateDataScrubber` does the same and also drops what errors carry: the values of
+  database driver errors (keeping the error type, table, column, constraint and SQL state),
+  the input of validation errors (keeping the field names), quoted text and numbers of six
+  digits or more in exception messages, and `[SQL: ...]`, `[parameters: ...]` and `DETAIL:`
+  tails. It is the filter Agenda had in `service_logs.py`; apps that keep personal data in
+  their tables use it:
+
+```python
+configure_observability(app, settings, scrubber=PrivateDataScrubber())
+```
+
+An app with more to hide subclasses either one and overrides `message`, `value` or
+`exception`, or passes `filters=[...]`, plain `logging.Filter` objects run on the handler
+before each line is written. `PrivateErrorFilter` and `PrivateAddressFilter` are also
+available for handlers the kit does not own.
+
+Logging and the request context need no extra; traces need `[observability]`.
+
 ## Settings
 
 `PersistenceKitSettings` gathers what most services need: auth, storage,
@@ -1231,6 +1376,12 @@ changes in the environment.
 | `ENCRYPTED_PRIVATE_KEY` | Base64 PEM of the RSA private key that unwraps encrypted payloads |
 | `ENCRYPTED_TYPE` | `memory` (default, key generated at startup), `local`, or `kms` for AWS KMS |
 | `KMS_KEY_ID` | The KMS key that unwraps the AES key, required by `kms` |
+| `SERVICE_NAME`, `SERVICE_VERSION`, `ENVIRONMENT` | Written on every log line and on the traces. `ENVIRONMENT` defaults to `STAGE` |
+| `LOG_LEVEL`, `LOG_FORMAT` | `INFO` by default; `json` (default) or `text` |
+| `LOG_ACTOR_KEY` | Key of the HMAC that turns a username into the `actor` of the logs. Random per process when empty |
+| `OBSERVABILITY_ENABLED` | Turns tracing on or off (`true`) |
+| `OTLP_TRACES_ENDPOINT` | OTLP/HTTP endpoint of the traces (`http://tempo:4318/v1/traces`); empty turns tracing off |
+| `TRACES_SAMPLE_RATIO` | Share of new traces kept, from `0` to `1` (`1`) |
 | `MAIL_BACKEND` | `memory` (default) or `smtp` |
 | `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME` | Default sender. The address is required by `smtp` |
 | `MAIL_SMTP_HOST`, `MAIL_SMTP_PORT` | The relay. Port defaults to `587` |
@@ -1360,7 +1511,7 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **1547 tests passing** (version 3.34.0). Async tests use
+Current baseline: **1791 tests passing** (version 3.37.0). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is
@@ -1374,7 +1525,8 @@ sums of `tests/repository/mongo_repo/test_mongo_repo_sums.py` a second time,
 through the aggregation pipeline of a real server instead of the fake one.
 
 `tests/test_capabilities.py` guards the lazy-import promise: it fails if merely
-importing `persistence_kit` drags in fastapi, pyjwt, boto3 or jinja2.
+importing `persistence_kit` drags in fastapi, pyjwt, boto3 or jinja2, or if importing
+`persistence_kit.observability` loads fastapi or the OpenTelemetry SDK.
 
 ## Releasing
 
