@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "persistence-kit"
-version = "3.37.0"
+version = "3.37.1"
 description = "Reusable persistence and repository toolkit"
 authors = ["Andres Felipe Serrano Barrios <andresfserrano1@gmail.com>"]
 readme = "README.md"
@@ -43,7 +43,7 @@ opentelemetry-sdk = {version = ">=1.27.0,<2.0.0", optional = true}
 opentelemetry-exporter-otlp-proto-http = {version = ">=1.27.0,<2.0.0", optional = true}
 opentelemetry-instrumentation-fastapi = {version = ">=0.48b0,<1.0.0", optional = true, allow-prereleases = true}
 opentelemetry-instrumentation-sqlalchemy = {version = ">=0.48b0,<1.0.0", optional = true, allow-prereleases = true}
-opentelemetry-instrumentation-httpx = {version = ">=0.48b0,<1.0.0", optional = true, allow-prereleases = true}
+opentelemetry-instrumentation-httpx = {version = ">=0.65b0,<1.0.0", optional = true, allow-prereleases = true}
 aiosqlite = {version = ">=0.20.0,<1.0.0", optional = true}
 
 [tool.poetry.extras]
@@ -67,6 +67,7 @@ all = ["fastapi", "boto3", "pyjwt", "python-multipart", "httpx", "cryptography",
 pytest = "^8.3.0"
 pytest-asyncio = ">=0.23.0,<2.0.0"
 tzdata = ">=2024.1"
+httpx2 = ">=2.0.0"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

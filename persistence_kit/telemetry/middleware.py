@@ -1,8 +1,10 @@
 """Pure ASGI middleware that opens the request context and writes one access line per request."""
 
 import logging
+import re
 import time
 from typing import Any
+from urllib.parse import unquote
 
 from persistence_kit.telemetry.context import (
     REQUEST_ID_HEADER,
@@ -23,6 +25,9 @@ UNMATCHED_ROUTE = "unmatched"
 SERVER_ERROR = 500
 DEFAULT_UNLOGGED_PATHS = ("/docs", "/redoc", "/openapi.json")
 REQUEST_ID_KEY = REQUEST_ID_HEADER.encode("latin-1")
+FASTAPI_SCOPE = "fastapi"
+EFFECTIVE_ROUTE = "effective_route_context"
+PATH_PARAMETER = re.compile(r"\{(\w+)(?::[^}]*)?\}")
 
 
 def level_for(status_code: int) -> int:
@@ -33,8 +38,41 @@ def level_for(status_code: int) -> int:
     return logging.INFO
 
 
+def _path_of(route: Any) -> str | None:
+    return getattr(route, "path_format", None) or getattr(route, "path", None)
+
+
+def _included_path(scope: dict, route: Any) -> str | None:
+    """The path FastAPI matched for a route of an included router, with the prefixes of every router above it."""
+    fastapi_scope = scope.get(FASTAPI_SCOPE)
+    included = fastapi_scope.get(EFFECTIVE_ROUTE) if isinstance(fastapi_scope, dict) else None
+    if included is None or getattr(included, "original_route", None) is not route:
+        return None
+    return _path_of(getattr(included, "starlette_route", None)) or getattr(included, "path_format", None)
+
+
+def _mount_prefix(scope: dict, path: str) -> str:
+    """The prefix of the ``Mount`` the route lives under, with its own parameters back as ``{name}``."""
+    root, app_root = scope.get("root_path") or "", scope.get("app_root_path")
+    if app_root is None or not root.startswith(app_root):
+        return ""
+    params = scope.get("path_params") or {}
+    named = set(PATH_PARAMETER.findall(path))
+    free = {str(value): name for name, value in params.items() if name not in named}
+    segments = []
+    for segment in root[len(app_root) :].split("/"):
+        name = free.pop(unquote(segment), None) if segment else None
+        segments.append("{" + name + "}" if name else segment)
+    return "/".join(segments).rstrip("/")
+
+
 def route_template(scope: dict) -> str:
-    return getattr(scope.get("route"), "path", None) or UNMATCHED_ROUTE
+    """The full path template that matched: included router prefixes and mount prefixes included."""
+    route = scope.get("route")
+    path = _included_path(scope, route) or _path_of(route)
+    if not path:
+        return UNMATCHED_ROUTE
+    return _mount_prefix(scope, path) + path
 
 
 class ResponseWatch:

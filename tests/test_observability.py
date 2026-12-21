@@ -44,6 +44,7 @@ ACTOR_KEY = "actor-key-for-tests-with-32-characters"
 EXPORTER = InMemorySpanExporter()
 PROCESSOR = SimpleSpanProcessor(EXPORTER)
 TRACEPARENT_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+HTTP_CLIENT_LOGGERS = ("httpx", "httpx2")
 
 
 def settings(**values) -> PersistenceKitSettings:
@@ -70,7 +71,7 @@ def clean_logging():
 
 def lines(stream: io.StringIO) -> list[dict]:
     found = [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()]
-    return [line for line in found if line["logger"] != "httpx"]
+    return [line for line in found if line["logger"] not in HTTP_CLIENT_LOGGERS]
 
 
 def access_lines(stream: io.StringIO) -> list[dict]:
@@ -465,3 +466,244 @@ def test_the_rest_client_keeps_headers_the_caller_set_and_adds_nothing_outside_a
     assert "X-Request-ID" not in outside
     assert chosen == {"x-request-id": "chosen-by-caller"}
     assert fresh["X-Request-ID"] == TRACEPARENT_ID
+
+
+def test_extra_fields_named_like_the_context_do_not_collide_and_the_explicit_value_wins():
+    stream = io.StringIO()
+    app = build_app(stream)
+
+    @app.get("/api/v1/explicit", dependencies=[Depends(who_acts)])
+    def explicit():
+        logging.getLogger("app.explicit").info(
+            "explicit_fields",
+            extra={"business_id": "b-77", "username": "other", "actor": "job", "session_id": "s-9", "document": "99887766"},
+        )
+        return {}
+
+    response = TestClient(app).get("/api/v1/explicit", headers={"X-Forwarded-For": "203.0.113.9"})
+
+    assert response.status_code == 200
+    explicit_line, access = lines(stream)
+    assert explicit_line["business_id"] == "b-77" and explicit_line["username"] == "other"
+    assert explicit_line["actor"] == "job" and explicit_line["session_id"] == "s-9"
+    assert explicit_line["document"] == "***7766" and "99887766" not in stream.getvalue()
+    assert explicit_line["client_ip"] == "203.0.113.9"
+    assert explicit_line["transaction_id"] == access["transaction_id"] == response.headers["x-request-id"]
+    assert access["business_id"] == "42" and access["actor"] == fingerprint("ana.perez@example.org")
+
+
+def test_extra_context_fields_outside_a_request_are_written_as_given():
+    stream = io.StringIO()
+    configure_logging(settings(), stream=stream)
+
+    logging.getLogger("app.jobs").info("job_done", extra={"business_id": 5, "transaction_id": "job-1"})
+
+    [line] = lines(stream)
+    assert line["business_id"] == 5 and line["transaction_id"] == "job-1"
+
+
+def test_a_security_event_may_carry_context_named_fields():
+    stream = io.StringIO()
+    app = build_app(stream)
+
+    @app.post("/api/v1/login")
+    def login():
+        record_security_event("login_failed", username="intruder", business_id="b-1", client_ip="198.51.100.4")
+        raise HTTPException(status_code=401)
+
+    response = TestClient(app).post("/api/v1/login")
+
+    [event] = [line for line in lines(stream) if line.get("security_event")]
+    assert event["security_event"] == "login_failed" and event["level"] == "WARNING"
+    assert event["username"] == "intruder" and event["business_id"] == "b-1" and event["client_ip"] == "198.51.100.4"
+    assert event["transaction_id"] == response.headers["x-request-id"]
+
+
+def test_an_audit_line_keeps_its_own_business_and_actor_over_the_request_context():
+    stream = io.StringIO()
+    app = build_app(stream)
+    audit = logging.getLogger("audit")
+
+    @app.post("/api/v1/audited", dependencies=[Depends(who_acts)])
+    def audited():
+        audit.info("operator_audit", extra={"audit": True, "business_id": "b-9", "actor": "operator", "action": "suspend"})
+        record = audit.makeRecord(audit.name, logging.INFO, __file__, 0, "operator_audit", (), None)
+        for field, value in {"audit": True, "business_id": "b-10", "entry_hash": "abc"}.items():
+            setattr(record, field, value)
+        audit.handle(record)
+        return {}
+
+    response = TestClient(app).post("/api/v1/audited")
+
+    by_extra, by_record = [line for line in lines(stream) if line.get("audit")]
+    assert by_extra["audit"] is True and by_extra["business_id"] == "b-9" and by_extra["actor"] == "operator"
+    assert by_extra["action"] == "suspend" and by_extra["transaction_id"] == response.headers["x-request-id"]
+    assert by_record["business_id"] == "b-10" and by_record["entry_hash"] == "abc"
+    assert by_record["actor"] == fingerprint("ana.perez@example.org")
+    assert by_record["transaction_id"] == response.headers["x-request-id"]
+
+
+def test_app_filters_see_the_request_context_on_the_record():
+    seen: list[tuple] = []
+
+    class Spy(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            seen.append((record.getMessage(), record.business_id, record.transaction_id))
+            return True
+
+    stream = io.StringIO()
+    app = build_app(stream, filters=[Spy()])
+
+    response = TestClient(app).get("/api/v1/clients/7")
+
+    assert ("client_read", "42", response.headers["x-request-id"]) in seen
+
+
+def test_a_formatter_of_the_kit_on_another_handler_still_writes_the_context():
+    from persistence_kit.observability import JsonLogFormatter
+
+    stream, side = io.StringIO(), io.StringIO()
+    app = build_app(stream)
+    handler = logging.StreamHandler(side)
+    handler.setFormatter(JsonLogFormatter(service="side"))
+    logger = logging.getLogger("app.side")
+    logger.addHandler(handler)
+    logger.propagate = False
+
+    @app.get("/api/v1/side", dependencies=[Depends(who_acts)])
+    def side_route():
+        logger.info("side_line", extra={"username": "explicit"})
+        return {}
+
+    try:
+        response = TestClient(app).get("/api/v1/side")
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+
+    line = json.loads(side.getvalue())
+    assert line["transaction_id"] == response.headers["x-request-id"]
+    assert line["business_id"] == "42" and line["username"] == "explicit"
+
+
+def nested_app(stream: io.StringIO) -> FastAPI:
+    from fastapi import APIRouter
+
+    orders = APIRouter(prefix="/businesses/{business_id}")
+
+    @orders.get("/orders/{order_id}")
+    def order(business_id: str, order_id: int):
+        return {}
+
+    service = APIRouter(prefix="/v1")
+    service.include_router(orders)
+    api = APIRouter(prefix="/api/market")
+    api.include_router(service)
+
+    tenant_app = FastAPI()
+    tenant_routes = APIRouter(prefix="/things")
+
+    @tenant_routes.get("/{thing}")
+    def thing(thing: str):
+        return {}
+
+    tenant_app.include_router(tenant_routes)
+
+    app = FastAPI()
+    app.include_router(api)
+    app.mount("/tenants/{tenant}", tenant_app)
+    app.mount("/admin", tenant_app)
+    configure_observability(app, settings(), stream=stream)
+    return app
+
+
+def test_the_route_of_nested_routers_carries_every_prefix():
+    stream = io.StringIO()
+    client = TestClient(nested_app(stream))
+
+    response = client.get("/api/market/v1/businesses/b1/orders/7")
+
+    assert response.status_code == 200
+    [access] = access_lines(stream)
+    assert access["route"] == "/api/market/v1/businesses/{business_id}/orders/{order_id}"
+    assert access["path"] == "/api/market/v1/businesses/b1/orders/7"
+
+
+def test_the_route_under_a_mount_carries_the_mount_prefix_as_a_template():
+    stream = io.StringIO()
+    client = TestClient(nested_app(stream))
+
+    with_parameter = client.get("/tenants/acme/things/lamp")
+    plain = client.get("/admin/things/lamp")
+
+    assert with_parameter.status_code == plain.status_code == 200
+    first, second = access_lines(stream)
+    assert first["route"] == "/tenants/{tenant}/things/{thing}"
+    assert second["route"] == "/admin/things/{thing}"
+
+
+class EchoHeaders:
+    """A real HTTP server on localhost that answers with the headers it received."""
+
+    def __enter__(self) -> str:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(dict(self.headers.items())).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return None
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def __exit__(self, *exc) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_httpx2_calls_are_traced_and_carry_the_transaction_id():
+    httpx2 = pytest.importorskip("httpx2")
+    EXPORTER.clear()
+    with EchoHeaders() as base_url:
+        app = build_app(io.StringIO(), traced=True)
+
+        @app.get("/api/v1/outbound-httpx2")
+        async def outbound_httpx2():
+            async with httpx2.AsyncClient() as client:
+                sent_async = (await client.get(f"{base_url}/async")).json()
+            with httpx2.Client() as client:
+                sent_sync = client.get(f"{base_url}/sync", headers={"X-Request-ID": "chosen"}).json()
+            return {"async": sent_async, "sync": sent_sync}
+
+        response = TestClient(app).get("/api/v1/outbound-httpx2")
+
+    transaction_id = response.headers["x-request-id"]
+    sent = {name: {key.lower(): value for key, value in headers.items()} for name, headers in response.json().items()}
+    assert sent["async"]["x-request-id"] == transaction_id
+    assert sent["sync"]["x-request-id"] == "chosen"
+    assert sent["async"]["traceparent"].split("-")[1] == transaction_id
+    assert sent["sync"]["traceparent"].split("-")[1] == transaction_id
+    clients = [span for span in EXPORTER.get_finished_spans() if span.kind.name == "CLIENT"]
+    assert len(clients) == 2 and {f"{span.context.trace_id:032x}" for span in clients} == {transaction_id}
+    assert {f"{span.context.span_id:016x}" for span in clients} == {
+        sent["async"]["traceparent"].split("-")[2],
+        sent["sync"]["traceparent"].split("-")[2],
+    }
+
+
+def test_each_http_client_module_is_instrumented_once():
+    httpx2 = pytest.importorskip("httpx2")
+    build_app(io.StringIO(), traced=True)
+    build_app(io.StringIO(), traced=True)
+
+    assert [module for module in TracingState.http_clients if module is httpx2] == [httpx2]

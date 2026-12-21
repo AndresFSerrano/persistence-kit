@@ -1236,22 +1236,31 @@ It does three things:
 - **Logs.** Every record goes to stdout as one JSON object (`LOG_FORMAT=text` gives a
   readable line for a terminal) with `timestamp, level, logger, event, service, version,
   environment, transaction_id`, the context fields that are set (`session_id, client_ip,
-  username, document, business_id, actor`) and the record's `extra` fields. The uvicorn
-  loggers go through the same handler and its own access log is turned off.
+  username, document, business_id, actor`) and the record's `extra` fields. The context is
+  added by a filter of the handler when the line is written, so `extra` may use the same
+  names (`logger.info("x", extra={"business_id": ...})`): the value the call passed wins and
+  is scrubbed like any other extra, and the context fills only what the call left out. The
+  uvicorn loggers go through the same handler and its own access log is turned off.
 - **Request context.** `RequestContextMiddleware` wraps the whole app, outside the tracing
   middleware. The transaction id is the trace id of an incoming `traceparent`, else an
   `X-Request-ID` that is a UUID, else a new one: 32 hex characters, sent back in
   `X-Request-ID` and kept in `request.state.transaction_id`. When the request ends it writes
   one `http_request` line on the `app.request` logger with `method, path, route, status,
-  duration_ms` and `transaction_id`; `route` is the template (`/clients/{client_id}`), or
-  `unmatched` when no route answered, and `status_code` repeats `status` for the SIGA
+  duration_ms` and `transaction_id`; `route` is the full template that matched, with the
+  prefixes of every included router and of any `app.mount` above it
+  (`/api/market/v1/businesses/{business_id}/orders`), or `unmatched` when no route answered, and `status_code` repeats `status` for the SIGA
   dashboards. 5xx lines are `ERROR`, 4xx `WARNING`. `HEALTHCHECK_PATH` and the docs are not
   logged.
 - **Traces**, with `[observability]`, when `OBSERVABILITY_ENABLED` is true and
   `OTLP_TRACES_ENDPOINT` is not empty: a global `TracerProvider` exporting over OTLP/HTTP,
   sampled at `TRACES_SAMPLE_RATIO` (parent based), whose trace id is the transaction id, so a
-  log line and its trace are found with the same value. FastAPI, httpx and the SQLAlchemy
-  engines of the kit are instrumented; `trace_engine(engine)` adds an engine of your own.
+  log line and its trace are found with the same value. FastAPI, httpx, httpx2 and the
+  SQLAlchemy engines of the kit are instrumented; `trace_engine(engine)` adds an engine of
+  your own. Each HTTP client is traced only if it is installed: every outbound call gets a
+  client span, `traceparent` and, unless the caller set one, `X-Request-ID` with the
+  transaction id, as the kit's REST client does. `httpx2` needs
+  `opentelemetry-instrumentation-httpx` 0.65b0 or newer; with an older one only `httpx` is
+  traced. After `httpx2.alias_httpx()` both names are one module and it is traced once.
 
 After authenticating, tell the logs who is acting:
 
@@ -1275,7 +1284,9 @@ included. Outside a request the bind helpers do nothing.
 `record_security_event(event, **fields)` writes a `WARNING` line on the `security` logger
 with `"security_event": event`. The events in use are `login_failed`, `login_locked`,
 `two_factor_failed`, `forbidden`, `rate_limited`, `audit_refused` and `body_decrypt_failed`;
-the dashboards count them in Loki.
+the dashboards count them in Loki. Its fields may be named like the context
+(`username="intruder"`, `business_id=...`) and then replace it on that line, as an audit line
+written with `extra={"audit": True, "business_id": ..., "actor": ...}` does.
 
 For SIGA, `viewer_location=True` reads the city and country of the CloudFront viewer
 headers, and `simulated_location=("Medellín", "CO")` stands in for them locally;
@@ -1307,7 +1318,7 @@ configure_observability(app, settings, scrubber=PrivateDataScrubber())
 
 An app with more to hide subclasses either one and overrides `message`, `value` or
 `exception`, or passes `filters=[...]`, plain `logging.Filter` objects run on the handler
-before each line is written. `PrivateErrorFilter` and `PrivateAddressFilter` are also
+before each line is written, after the request context is on the record. `PrivateErrorFilter` and `PrivateAddressFilter` are also
 available for handlers the kit does not own.
 
 Logging and the request context need no extra; traces need `[observability]`.
@@ -1511,7 +1522,7 @@ poetry install --with dev --all-extras
 poetry run pytest -q
 ```
 
-Current baseline: **1791 tests passing** (version 3.37.0). Async tests use
+Current baseline: **1801 tests passing** (version 3.37.1). Async tests use
 `pytest-asyncio` in strict mode, so each one carries `@pytest.mark.asyncio`.
 
 `tests/test_cache_mongo.py` runs the Mongo cache against a real server and is

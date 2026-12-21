@@ -21,24 +21,41 @@ OPTIONAL_CONTEXT_FIELDS = CONTEXT_FIELDS[1:]
 RECORD_FIELDS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime", "taskName", "color_message"}
 
 
-class RecordFactory:
-    """Copies the request context onto every record when it is created, not when it is written."""
-
-    def __init__(self, base: Any) -> None:
-        self.base = base
-
-    def __call__(self, *args: Any, **kwargs: Any) -> logging.LogRecord:
-        record = self.base(*args, **kwargs)
-        context = current_context()
-        for name in CONTEXT_FIELDS:
-            setattr(record, name, getattr(context, name) if context else None)
-        return record
+CONTEXT_MARK = "_request_context_fields"
 
 
-def install_record_factory() -> None:
-    current = logging.getLogRecordFactory()
-    if not isinstance(current, RecordFactory):
-        logging.setLogRecordFactory(RecordFactory(current))
+def context_values() -> dict[str, Any]:
+    context = current_context()
+    return {name: getattr(context, name) if context else None for name in CONTEXT_FIELDS}
+
+
+class RequestContextFilter(logging.Filter):
+    """Adds the request context to a record when the handler writes it.
+
+    A field the call already set, through ``extra`` or on the record, is left
+    alone: the context only fills what is missing, so ``extra`` never collides
+    with it and its value is the one written.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if hasattr(record, CONTEXT_MARK):
+            return True
+        filled = []
+        for name, value in context_values().items():
+            if name not in vars(record):
+                setattr(record, name, value)
+                filled.append(name)
+        setattr(record, CONTEXT_MARK, frozenset(filled))
+        return True
+
+
+def context_of(record: logging.LogRecord) -> dict[str, Any]:
+    """The context fields the filter filled in, or the current context when the record skipped the filter."""
+    filled = getattr(record, CONTEXT_MARK, None)
+    if filled is not None:
+        return {name: getattr(record, name, None) for name in CONTEXT_FIELDS if name in filled}
+    own = vars(record)
+    return {name: value for name, value in context_values().items() if name not in own}
 
 
 def environment_of(settings: Any) -> str:
@@ -56,13 +73,14 @@ class LogFields:
         self.scrubber = scrubber or SecretScrubber()
 
     def of(self, record: logging.LogRecord) -> dict[str, Any]:
-        fields: dict[str, Any] = {"transaction_id": getattr(record, "transaction_id", None)}
+        context = context_of(record)
+        fields: dict[str, Any] = {"transaction_id": context.get("transaction_id")}
         for name in OPTIONAL_CONTEXT_FIELDS:
-            value = getattr(record, name, None)
+            value = context.get(name)
             if value is not None:
                 fields[name] = value
         for key, value in vars(record).items():
-            if key not in RECORD_FIELDS and key not in CONTEXT_FIELDS and not key.startswith("_"):
+            if key not in RECORD_FIELDS and key not in context and not key.startswith("_"):
                 fields[key] = self.scrubber.value(key, value)
         exception = self.scrubber.exception(record)
         if exception:
@@ -134,19 +152,20 @@ def configure_logging(
     ``LOG_FORMAT`` picks ``json`` (default) or ``text``. ``scrubber`` decides what
     a line may say (``SecretScrubber`` by default, ``PrivateDataScrubber`` for
     apps with personal data). ``filters`` are extra ``logging.Filter`` objects
-    of the app, run on the handler before each line is written. Calling it again
+    of the app, run on the handler before each line is written, after the
+    request context is on the record. Calling it again
     replaces the handler instead of adding a second one. The uvicorn loggers go
     through this handler; its access log is off, since ``RequestContextMiddleware``
     writes one line per request.
     """
     set_actor_key(getattr(settings, "log_actor_key", "") or "")
-    install_record_factory()
     everyone = logging.getLogger()
     for handler in [found for found in everyone.handlers if found.get_name() == HANDLER_NAME]:
         everyone.removeHandler(handler)
     handler = logging.StreamHandler(stream or sys.stdout)
     handler.set_name(HANDLER_NAME)
     handler.setFormatter(build_formatter(settings, scrubber))
+    handler.addFilter(RequestContextFilter())
     for extra in filters:
         handler.addFilter(extra)
     everyone.addHandler(handler)
