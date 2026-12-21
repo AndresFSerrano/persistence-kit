@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional, Sequence, TypeVar, Generic, Hashable, Mapping, Protocol, Any
+from typing import Optional, Sequence, TypeVar, Generic, Hashable, Mapping, Protocol, Any, Awaitable, Callable
 try:
     from typing import override
 except ImportError:
@@ -279,8 +279,10 @@ class MongoRepository(Repository[T, TId], Generic[T, TId]):
         mapper: EntityMapper[T, TId],
         *,
         indexes: Mapping[str, Sequence[str]] | None = None,
+        before_delete: Callable[[Sequence[TId]], Awaitable[None]] | None = None,
     ) -> None:
         self._db = db
+        self._before_delete = before_delete
         self._mapper = mapper
         self._col: AsyncIOMotorCollection = db[mapper.collection()]
         self._indexes = {name: tuple(attrs) for name, attrs in (indexes or {}).items()}
@@ -347,6 +349,9 @@ class MongoRepository(Repository[T, TId], Generic[T, TId]):
     @override
     async def delete(self, entity_id: TId) -> None:
         reject_transaction("MongoDB")
+        before_delete = getattr(self, "_before_delete", None)
+        if before_delete is not None:
+            await before_delete([entity_id])
         await self._ensure_indexes()
         await self._col.delete_one({self._mapper.id_field(): entity_id})
 

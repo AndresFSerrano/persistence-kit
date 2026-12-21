@@ -13,6 +13,7 @@ class Relation(TypedDict, total=False):
     target_field: str
     source_by: str
     target_by: str
+    on_delete: str
 
 
 class EntityConfig(TypedDict, total=False):

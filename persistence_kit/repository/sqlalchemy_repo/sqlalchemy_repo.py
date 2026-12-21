@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, Optional, Sequence, TypeVar, Generic, Hashable, Mapping, Protocol
+from typing import Any, Awaitable, Callable, Optional, Sequence, TypeVar, Generic, Hashable, Mapping, Protocol
 try:
     from typing import override
 except ImportError:
@@ -35,6 +35,7 @@ from persistence_kit.repository.sqlalchemy_repo.schema_evolve import (
     ensure_missing_columns,
     ensure_foreign_keys,
 )
+from persistence_kit.repository.transaction import transaction
 from persistence_kit.repository.transaction_context import current_transaction, require_transaction
 from persistence_kit.repository_factory.registry.entity_registry import build_fk_map_from_registry
 
@@ -66,6 +67,12 @@ async def _connect(engine: AsyncEngine) -> AsyncIterator[AsyncConnection]:
             yield conn
         return
     yield await tx.connection(engine)
+
+
+async def _prepare(before_delete: Any) -> None:
+    prepare = getattr(before_delete, "prepare", None)
+    if prepare is not None:
+        await prepare()
 
 
 def _normalized_text_expr(col: Any) -> Any:
@@ -312,8 +319,10 @@ class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
         entity_key: str,
         *,
         indexes: Mapping[str, Sequence[str]] | None = None,
+        before_delete: Callable[[Sequence[TId]], Awaitable[None]] | None = None,
     ) -> None:
         self._engine = engine
+        self._before_delete = before_delete
         self._mapper = mapper
         self._entity_key = entity_key
         self._indexes = {name: tuple(attrs) for name, attrs in (indexes or {}).items()}
@@ -446,6 +455,16 @@ class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
     @override
     async def delete(self, entity_id: TId) -> None:
         await self._ensure_indexes()
+        before_delete = getattr(self, "_before_delete", None)
+        if before_delete is None:
+            await self._delete_one(entity_id)
+            return
+        await _prepare(before_delete)
+        async with transaction():
+            await before_delete([entity_id])
+            await self._delete_one(entity_id)
+
+    async def _delete_one(self, entity_id: TId) -> None:
         table = self._mapper.table()
         id_col = table.c[self._mapper.id_column()]
         stmt = sql_delete(table).where(id_col == entity_id)
@@ -457,6 +476,16 @@ class SqlAlchemyRepository(Repository[T, TId], Generic[T, TId]):
         if not entity_ids:
             return
         await self._ensure_indexes()
+        before_delete = getattr(self, "_before_delete", None)
+        if before_delete is None:
+            await self._delete_batches(entity_ids)
+            return
+        await _prepare(before_delete)
+        async with transaction():
+            await before_delete(entity_ids)
+            await self._delete_batches(entity_ids)
+
+    async def _delete_batches(self, entity_ids: Sequence[TId]) -> None:
         table = self._mapper.table()
         id_col = table.c[self._mapper.id_column()]
         async with _connect(self._engine) as conn:
