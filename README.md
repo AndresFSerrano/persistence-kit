@@ -777,6 +777,17 @@ It adds the repository `identity_session`, registered when either setting is on;
 sessions with both settings off. `isinstance(identity, SessionProvider)` says whether a provider
 has all this: Cognito and memory do not.
 
+#### Sessions for credentials the app verified
+
+When the application checks the credential itself (a badge, a link it signed), it opens the
+session with `open_trusted_session(username=..., origin=...)`: no password, and the same tokens,
+session record, limit per kind, maximum duration and last login date as a password login. An
+unknown, locked or disabled user gets the same error as in the login (401 `INVALID_CREDENTIALS`,
+429 `ACCOUNT_LOCKED`, 403 `ACCOUNT_DISABLED`); a full kind answers 403
+`SESSION_REPLACEMENT_REQUIRED`. It never skips the second factor: `SecondFactorIdentityProvider`
+answers 403 `SECOND_FACTOR_REQUIRED` and opens nothing. `isinstance(identity, TrustedSessionOpener)`
+says whether a provider can do it.
+
 ### Auth rate limit
 
 ```python

@@ -99,6 +99,10 @@ def _replacement_required() -> HTTPException:
     )
 
 
+def _second_factor_required() -> HTTPException:
+    return _error(status.HTTP_403_FORBIDDEN, "SECOND_FACTOR_REQUIRED", "Falta el código de verificación.")
+
+
 def _normalized(value: str) -> str:
     return value.strip().lower()
 
@@ -507,12 +511,7 @@ class RepositoryIdentityProvider(IdentityProvider):
                 user.roles = _joined_roles(kept)
                 await self._users.update(user)
 
-    async def _check_credentials(self, *, email: str, password: str) -> IdentityUser:
-        user = await self._user(email)
-        if user is None:
-            await self._verify(password, await self._decoy())
-            raise _invalid_credentials()
-        now = self._clock()
+    def _refuse_locked(self, user: IdentityUser, now: float) -> None:
         if user.locked_until > now:
             wait = max(1, int(user.locked_until - now))
             raise _error(
@@ -521,6 +520,14 @@ class RepositoryIdentityProvider(IdentityProvider):
                 "Demasiados intentos fallidos. Intenta de nuevo en unos minutos.",
                 headers={"Retry-After": str(wait)},
             )
+
+    async def _check_credentials(self, *, email: str, password: str) -> IdentityUser:
+        user = await self._user(email)
+        if user is None:
+            await self._verify(password, await self._decoy())
+            raise _invalid_credentials()
+        now = self._clock()
+        self._refuse_locked(user, now)
         if not await self._verify(password, user.password_hash):
             user.failed_attempts += 1
             if self._lockout_attempts > 0 and user.failed_attempts >= self._lockout_attempts:
@@ -681,6 +688,28 @@ class RepositoryIdentityProvider(IdentityProvider):
     ) -> LoginStart:
         user = await self._check_credentials(email=email, password=password)
         return await self._open_or_ask(user, self._session_request(user, origin, session_token))
+
+    async def _second_factor_applies(self, user: IdentityUser) -> bool:
+        return False
+
+    async def open_trusted_session(self, *, username: str, origin: SessionOrigin | None = None) -> LoginResult:
+        user = await self._user(username)
+        if user is None:
+            raise _invalid_credentials()
+        now = self._clock()
+        self._refuse_locked(user, now)
+        if not user.enabled:
+            raise _disabled()
+        if await self._second_factor_applies(user):
+            raise _second_factor_required()
+        user.failed_attempts = 0
+        user.locked_until = 0.0
+        user.last_login_at = now
+        await self._users.update(user)
+        started = await self._open_or_ask(user, self._session_request(user, origin))
+        if started.login is None:
+            raise _replacement_required()
+        return started.login
 
     async def replace_session(self, *, challenge_token: str) -> SecondFactorLogin:
         answered = await self._challenged(challenge_token, SecondFactorStep.SESSION)

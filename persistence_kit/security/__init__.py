@@ -16,6 +16,7 @@ from persistence_kit.security.ports import (
     SessionProvider,
     SessionVerifier,
     TokenVerifier,
+    TrustedSessionOpener,
     public_key_der_b64,
 )
 from persistence_kit.security.registration import (
@@ -116,6 +117,7 @@ __all__ = [
     "SessionProvider",
     "SessionVerifier",
     "TokenVerifier",
+    "TrustedSessionOpener",
     "CognitoIdentityProvider",
     "MemorySecurityProvider",
     "RepositoryIdentityProvider",
