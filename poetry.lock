@@ -2182,4 +2182,4 @@ tracing = ["opentelemetry-api"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<4.0"
-content-hash = "fa1abed25da2a129fd355b196286653bfff3e89881859ea80f33cca4250f6ab2"
+content-hash = "519e231d7f55ad81364bbf884ae28084b63712728b4d17ae8a81ec63008bd2ad"
