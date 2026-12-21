@@ -584,3 +584,59 @@ def test_a_formatter_of_the_kit_on_another_handler_still_writes_the_context():
     line = json.loads(side.getvalue())
     assert line["transaction_id"] == response.headers["x-request-id"]
     assert line["business_id"] == "42" and line["username"] == "explicit"
+
+
+def nested_app(stream: io.StringIO) -> FastAPI:
+    from fastapi import APIRouter
+
+    orders = APIRouter(prefix="/businesses/{business_id}")
+
+    @orders.get("/orders/{order_id}")
+    def order(business_id: str, order_id: int):
+        return {}
+
+    service = APIRouter(prefix="/v1")
+    service.include_router(orders)
+    api = APIRouter(prefix="/api/market")
+    api.include_router(service)
+
+    tenant_app = FastAPI()
+    tenant_routes = APIRouter(prefix="/things")
+
+    @tenant_routes.get("/{thing}")
+    def thing(thing: str):
+        return {}
+
+    tenant_app.include_router(tenant_routes)
+
+    app = FastAPI()
+    app.include_router(api)
+    app.mount("/tenants/{tenant}", tenant_app)
+    app.mount("/admin", tenant_app)
+    configure_observability(app, settings(), stream=stream)
+    return app
+
+
+def test_the_route_of_nested_routers_carries_every_prefix():
+    stream = io.StringIO()
+    client = TestClient(nested_app(stream))
+
+    response = client.get("/api/market/v1/businesses/b1/orders/7")
+
+    assert response.status_code == 200
+    [access] = access_lines(stream)
+    assert access["route"] == "/api/market/v1/businesses/{business_id}/orders/{order_id}"
+    assert access["path"] == "/api/market/v1/businesses/b1/orders/7"
+
+
+def test_the_route_under_a_mount_carries_the_mount_prefix_as_a_template():
+    stream = io.StringIO()
+    client = TestClient(nested_app(stream))
+
+    with_parameter = client.get("/tenants/acme/things/lamp")
+    plain = client.get("/admin/things/lamp")
+
+    assert with_parameter.status_code == plain.status_code == 200
+    first, second = access_lines(stream)
+    assert first["route"] == "/tenants/{tenant}/things/{thing}"
+    assert second["route"] == "/admin/things/{thing}"
