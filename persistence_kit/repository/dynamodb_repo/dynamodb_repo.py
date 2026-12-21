@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-from typing import Optional, Sequence, TypeVar, Generic, Hashable, Mapping, Any
+from typing import Optional, Sequence, TypeVar, Generic, Hashable, Mapping, Any, Awaitable, Callable
 try:
     from typing import override
 except ImportError:
@@ -142,8 +142,11 @@ class DynamoRepository(Repository[T, TId], Generic[T, TId]):
         table_name: str,
         mapper: DynamoMapper,
         region: str = "us-east-1",
+        *,
+        before_delete: Callable[[Sequence[TId]], Awaitable[None]] | None = None,
     ) -> None:
         self._mapper = mapper
+        self._before_delete = before_delete
         self._dynamodb = boto3.resource("dynamodb", region_name=region)
         self._table = self._dynamodb.Table(table_name)
 
@@ -190,6 +193,9 @@ class DynamoRepository(Repository[T, TId], Generic[T, TId]):
     @override
     async def delete(self, entity_id: TId) -> None:
         reject_transaction("DynamoDB")
+        before_delete = getattr(self, "_before_delete", None)
+        if before_delete is not None:
+            await before_delete([entity_id])
         await asyncio.to_thread(
             self._table.delete_item,
             Key={"id": _serialize_value(entity_id)},

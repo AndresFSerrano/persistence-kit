@@ -287,6 +287,33 @@ Relation fields:
 - `source_field`: field in the join entity pointing to the source
 - `source_by`: lookup field for the source side when `through` is used
 - `target_by`: lookup field for the target side when `through` is used
+- `on_delete` (optional): what happens to this entity when the row it points to is deleted, `"cascade"` or `"restrict"` (the default)
+
+### Deleting With `on_delete`
+
+File: `persistence_kit/repository_factory/registry/cascade.py`
+
+With `"on_delete": "cascade"` on a child's relation, deleting the parent through
+its repository deletes those children first, and their own cascading children, on
+every backend:
+
+```python
+register_entity("panel", {
+    "entity": Panel,
+    "collection": "panels",
+    "relations": {
+        "board": {"local_field": "board_id", "target": "board", "by": "id", "on_delete": "cascade"},
+    },
+})
+
+await get_repo("board").delete(board_id)   # also deletes its panels
+```
+
+- Without `on_delete` nothing changes: deleting the parent leaves the children, and Postgres refuses it while they exist (`ON DELETE RESTRICT`). That guard stays for every relation, cascading or not.
+- Postgres and SQLite delete the parent and its children in one `transaction()`: if the parent cannot go, the children stay. A child stored in Mongo or DynamoDB cannot join it and raises `TransactionNotSupportedError`.
+- Memory, Mongo and DynamoDB delete the children first and then the parent, without a transaction.
+- Only a relation that keeps its parent in its own `local_field`, one parent per row, can cascade. Anything else, or a value other than `"cascade"` and `"restrict"`, raises `ValueError` when a repository is built.
+- `delete_many` cascades too.
 
 ## Repository Factory
 

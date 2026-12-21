@@ -18,6 +18,7 @@ from persistence_kit.repository.sqlalchemy_repo.sqlalchemy_dataclass_mapper impo
 from persistence_kit.repository.sqlalchemy_repo.sqlalchemy_engine import get_engine
 from persistence_kit.repository.sqlalchemy_repo.sqlalchemy_repo import SqlAlchemyRepository
 from persistence_kit.repository.sqlalchemy_repo.table_factory import build_table_from_dataclass
+from persistence_kit.repository_factory.registry.cascade import cascade_hook
 from persistence_kit.repository_factory.registry.entity_registry import EntityConfig, get_entity_config
 from persistence_kit.repository_factory.view.populating_repository import PopulatingRepository
 
@@ -79,12 +80,15 @@ def _repo_cached(entity_key: str, resolved: Database) -> Repository[Any, UUID]:
     config = get_entity_config(entity_key)
     entity_type = cast(type, config["entity"])
     indexes = _composite_indexes(entity_key, config)
+    hook = cascade_hook(entity_key, get_repo)
+    cascading = {"before_delete": hook} if hook is not None else {}
 
     if resolved is Database.MEMORY:
         return MemoryRepository[Any, UUID](
             id_getter=lambda e: e.id,
             unique_indexes=_to_memory_unique(config.get("unique")),
             entity_type=entity_type,
+            **cascading,
         )
 
     if resolved is Database.MONGO:
@@ -97,7 +101,7 @@ def _repo_cached(entity_key: str, resolved: Database) -> Repository[Any, UUID]:
                 for key, value in (config.get("unique") or {}).items()
             },
         )
-        return MongoRepository[Any, UUID](db, mapper, indexes=indexes)
+        return MongoRepository[Any, UUID](db, mapper, indexes=indexes, **cascading)
 
     if resolved is Database.DYNAMODB:
         from persistence_kit.repository.dynamodb_repo.dynamodb_mapper import DynamoMapper
@@ -119,7 +123,10 @@ def _repo_cached(entity_key: str, resolved: Database) -> Repository[Any, UUID]:
             },
         )
         return DynamoRepository[Any, UUID](
-            table_name, dynamo_mapper, region=settings.dynamodb_region
+            table_name,
+            dynamo_mapper,
+            region=settings.dynamodb_region,
+            **cascading,
         )
 
     if resolved in (Database.POSTGRES, Database.SQLITE):
@@ -135,7 +142,9 @@ def _repo_cached(entity_key: str, resolved: Database) -> Repository[Any, UUID]:
                 for key, value in (config.get("unique") or {}).items()
             },
         )
-        return SqlAlchemyRepository[Any, UUID](engine, mapper, entity_key, indexes=indexes)
+        return SqlAlchemyRepository[Any, UUID](
+            engine, mapper, entity_key, indexes=indexes, **cascading
+        )
 
     raise ValueError(f"Database {resolved} no soportado: {entity_key}")
 

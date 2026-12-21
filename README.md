@@ -72,7 +72,7 @@ What goes in a registration:
 | `database` | `Database.MEMORY`, `MONGO`, `POSTGRES`, `SQLITE` or `DYNAMODB`. Defaults to `REPO_DATABASE` |
 | `unique` | Indexed lookups, `{"index_name": "field"}`, used by `get_by_index` |
 | `indexes` | Composite, non-unique indexes for filters and counts, `{"index_name": ["field", ...]}`. Postgres, SQLite and Mongo create them; memory ignores them; DynamoDB rejects them |
-| `relations` | How this entity joins to others, including many-to-many through a pivot |
+| `relations` | How this entity joins to others, including many-to-many through a pivot. With `"on_delete": "cascade"`, deleting the parent deletes this entity's rows too |
 
 Relations are what `get_repo_view(...)` reads to return an entity with its
 related rows already populated, so you do not write joins by hand. The shapes and

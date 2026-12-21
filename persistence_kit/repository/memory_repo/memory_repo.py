@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 from functools import partial
-from typing import Optional, Sequence, TypeVar, Generic, Callable, Hashable, Iterable, Mapping, Any
+from typing import Optional, Sequence, TypeVar, Generic, Callable, Hashable, Iterable, Mapping, Any, Awaitable
 try:
     from typing import override
 except ImportError:
@@ -43,8 +43,10 @@ class MemoryRepository(Repository[T, TId], Generic[T, TId]):
         unique_indexes: dict[str, Callable[[T], Hashable]] | None = None,
         *,
         entity_type: type[T] | None = None,
+        before_delete: Callable[[Sequence[TId]], Awaitable[None]] | None = None,
     ) -> None:
         self._id_getter = id_getter
+        self._before_delete = before_delete
         self._entity_type = entity_type
         self._items: dict[TId, T] = {}
         self._indexes: dict[str, dict[Hashable, TId]] = {k: {} for k in (unique_indexes or {})}
@@ -130,6 +132,9 @@ class MemoryRepository(Repository[T, TId], Generic[T, TId]):
 
     @override
     async def delete(self, entity_id: TId) -> None:
+        before_delete = getattr(self, "_before_delete", None)
+        if before_delete is not None:
+            await before_delete([entity_id])
         await self._claim(entity_id)
         ent = self._items.pop(entity_id, None)
         if not ent:
