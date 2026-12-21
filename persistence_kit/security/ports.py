@@ -202,6 +202,11 @@ class SecondFactorProvider(SessionProvider, Protocol):
     async def reset_second_factor(self, *, username: str) -> bool: ...
 
 
+@runtime_checkable
+class TrustedSessionOpener(Protocol):
+    async def open_trusted_session(self, *, username: str, origin: SessionOrigin | None = None) -> LoginResult: ...
+
+
 class TokenVerifier(Protocol):
     def verify(self, token: str) -> dict[str, Any]: ...
 

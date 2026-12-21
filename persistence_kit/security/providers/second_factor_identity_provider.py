@@ -14,6 +14,7 @@ from persistence_kit.security.providers.repository_identity_provider import (
     _error,
     _invalid_token,
     _normalized,
+    _second_factor_required,
 )
 from persistence_kit.security.registration import (
     LoginChallenge,
@@ -263,7 +264,10 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
         self, *, email: str, password: str, origin: SessionOrigin | None = None
     ) -> LoginResult:
         await self._check_credentials(email=email, password=password)
-        raise _error(status.HTTP_403_FORBIDDEN, "SECOND_FACTOR_REQUIRED", "Falta el código de verificación.")
+        raise _second_factor_required()
+
+    async def _second_factor_applies(self, user: IdentityUser) -> bool:
+        return True
 
     async def start_login(
         self,
