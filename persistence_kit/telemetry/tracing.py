@@ -7,17 +7,21 @@ at the top, because the SQLAlchemy engine factory of the kit calls
 ``observability`` extra installed.
 """
 
+import importlib
 import weakref
 from typing import Any
 
-from persistence_kit.telemetry.context import current_context
+from persistence_kit.telemetry.context import current_context, current_transaction_id
+
+REQUEST_ID_HEADER = "X-Request-ID"
+HTTP_CLIENTS = (("httpx2", "HTTPX2ClientInstrumentor"), ("httpx", "HTTPXClientInstrumentor"))
 
 
 class TracingState:
     """What tracing has already set up in this process."""
 
     provider: Any = None
-    httpx_ready = False
+    http_clients: list[Any] = []
     engines: "weakref.WeakSet[Any]" = weakref.WeakSet()
     traced_engines: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
@@ -60,6 +64,46 @@ def trace_engine(engine: Any) -> Any:
     return engine
 
 
+def add_request_id(span: Any, request: Any) -> None:
+    """Request hook of the httpx instrumentations: ``X-Request-ID`` is the transaction id, unless the caller set one."""
+    transaction_id = current_transaction_id()
+    headers = getattr(request, "headers", None)
+    if transaction_id and headers is not None and REQUEST_ID_HEADER not in headers:
+        headers[REQUEST_ID_HEADER] = transaction_id
+
+
+async def add_request_id_async(span: Any, request: Any) -> None:
+    add_request_id(span, request)
+
+
+def _loaded(module_name: str) -> Any:
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return None
+
+
+def _instrument_http_clients() -> None:
+    """Trace ``httpx`` and ``httpx2``, each one only if it is installed and the instrumentation knows it.
+
+    httpx2 goes first: after ``httpx2.alias_httpx()`` both names are the httpx2 module,
+    which is traced once, by the instrumentor that knows it.
+    """
+    from opentelemetry.instrumentation import httpx as instrumentation
+
+    for module_name, instrumentor_name in HTTP_CLIENTS:
+        module = _loaded(module_name)
+        instrumentor = getattr(instrumentation, instrumentor_name, None)
+        if module is None or instrumentor is None or any(module is done for done in TracingState.http_clients):
+            continue
+        instrumentor().instrument(
+            tracer_provider=TracingState.provider,
+            request_hook=add_request_id,
+            async_request_hook=add_request_id_async,
+        )
+        TracingState.http_clients.append(module)
+
+
 def _otlp_processor(endpoint: str) -> Any:
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -97,7 +141,7 @@ def configure_tracing(
     span_processor: Any = None,
     excluded_paths: tuple[str, ...] = (),
 ) -> bool:
-    """Start tracing for the process and instrument FastAPI, httpx and SQLAlchemy.
+    """Start tracing for the process and instrument FastAPI, httpx, httpx2 and SQLAlchemy.
 
     Off when ``OTLP_TRACES_ENDPOINT`` is empty and no ``span_processor`` is
     given. The tracer provider is created once per process and set as the
@@ -108,14 +152,11 @@ def configure_tracing(
         return False
     from opentelemetry import trace
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-    from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
     if TracingState.provider is None:
         TracingState.provider = _build_provider(settings, span_processor or _otlp_processor(endpoint), environment)
         trace.set_tracer_provider(TracingState.provider)
-    if not TracingState.httpx_ready:
-        HTTPXClientInstrumentor().instrument(tracer_provider=TracingState.provider)
-        TracingState.httpx_ready = True
+    _instrument_http_clients()
     for engine in list(TracingState.engines):
         _instrument_engine(engine)
     FastAPIInstrumentor.instrument_app(

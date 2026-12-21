@@ -640,3 +640,70 @@ def test_the_route_under_a_mount_carries_the_mount_prefix_as_a_template():
     first, second = access_lines(stream)
     assert first["route"] == "/tenants/{tenant}/things/{thing}"
     assert second["route"] == "/admin/things/{thing}"
+
+
+class EchoHeaders:
+    """A real HTTP server on localhost that answers with the headers it received."""
+
+    def __enter__(self) -> str:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(dict(self.headers.items())).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return None
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def __exit__(self, *exc) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_httpx2_calls_are_traced_and_carry_the_transaction_id():
+    httpx2 = pytest.importorskip("httpx2")
+    EXPORTER.clear()
+    with EchoHeaders() as base_url:
+        app = build_app(io.StringIO(), traced=True)
+
+        @app.get("/api/v1/outbound-httpx2")
+        async def outbound_httpx2():
+            async with httpx2.AsyncClient() as client:
+                sent_async = (await client.get(f"{base_url}/async")).json()
+            with httpx2.Client() as client:
+                sent_sync = client.get(f"{base_url}/sync", headers={"X-Request-ID": "chosen"}).json()
+            return {"async": sent_async, "sync": sent_sync}
+
+        response = TestClient(app).get("/api/v1/outbound-httpx2")
+
+    transaction_id = response.headers["x-request-id"]
+    sent = {name: {key.lower(): value for key, value in headers.items()} for name, headers in response.json().items()}
+    assert sent["async"]["x-request-id"] == transaction_id
+    assert sent["sync"]["x-request-id"] == "chosen"
+    assert sent["async"]["traceparent"].split("-")[1] == transaction_id
+    assert sent["sync"]["traceparent"].split("-")[1] == transaction_id
+    clients = [span for span in EXPORTER.get_finished_spans() if span.kind.name == "CLIENT"]
+    assert len(clients) == 2 and {f"{span.context.trace_id:032x}" for span in clients} == {transaction_id}
+    assert {f"{span.context.span_id:016x}" for span in clients} == {
+        sent["async"]["traceparent"].split("-")[2],
+        sent["sync"]["traceparent"].split("-")[2],
+    }
+
+
+def test_each_http_client_module_is_instrumented_once():
+    httpx2 = pytest.importorskip("httpx2")
+    build_app(io.StringIO(), traced=True)
+    build_app(io.StringIO(), traced=True)
+
+    assert [module for module in TracingState.http_clients if module is httpx2] == [httpx2]
