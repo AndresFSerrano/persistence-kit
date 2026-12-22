@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -290,11 +290,16 @@ def get_second_factor_provider(settings: PersistenceKitSettings) -> SecondFactor
 
 
 def get_identity_provider(
-    settings: PersistenceKitSettings, *, reset_mail: "Callable[[str, str, int], MailMessage] | None" = None
+    settings: PersistenceKitSettings,
+    *,
+    reset_mail: "Callable[[str, str, int], MailMessage] | None" = None,
+    session_limit: Callable[[str, str], Awaitable[int]] | None = None,
 ) -> IdentityProvider:
     """`reset_mail` takes the email, the code and the minutes it lasts and returns the message to send.
 
-    Only the `repository` provider uses it; without it the kit writes a plain text of its own.
+    `session_limit` takes the username and the kind of device and returns how many sessions of that kind the
+    user may have open. It is asked only with `IDENTITY_SESSIONS_PER_KIND` above 0, which is the limit without it.
+    Only the `repository` provider uses them; without `reset_mail` the kit writes a plain text of its own.
     """
     if settings.auth_provider == AuthProvider.REPOSITORY:
         if settings.identity_second_factor_enabled:
@@ -307,6 +312,8 @@ def get_identity_provider(
             )
         if reset_mail is not None:
             provider.use_reset_mail(reset_mail)
+        if session_limit is not None:
+            provider.use_session_limit(session_limit)
         return provider
     return _identity_provider_cached(
         settings.auth_provider.value,

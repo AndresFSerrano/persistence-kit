@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID, uuid4
@@ -146,6 +146,7 @@ def _open_session_view(row: IdentitySession) -> OpenSession:
 
 
 ResetMail = Callable[[str, str, int], MailMessage]
+SessionLimit = Callable[[str, str], Awaitable[int]]
 
 
 @dataclass(frozen=True)
@@ -157,21 +158,30 @@ class SessionRequest:
     closing: str | None = None
     trust_device: bool = False
     mark: str = ""
+    also_closing: tuple[str, ...] = ()
 
     def saved(self) -> dict[str, Any]:
         origin = self.origin
+        also_closing = {"also_closing": list(self.also_closing)} if self.also_closing else {}
         return {
             "origin": [origin.kind, origin.device, origin.place] if origin is not None else None,
             "replaces": self.replaces,
             "closing": self.closing,
             "trust_device": self.trust_device,
             "mark": self.mark,
+            **also_closing,
         }
 
     @classmethod
     def read(cls, saved: dict[str, Any]) -> "SessionRequest":
         origin = saved["origin"]
-        return cls(**{**saved, "origin": SessionOrigin(*origin) if origin else None})
+        return cls(
+            **{
+                **saved,
+                "origin": SessionOrigin(*origin) if origin else None,
+                "also_closing": tuple(saved.get("also_closing", ())),
+            }
+        )
 
 
 ANY_SESSION = SessionRequest()
@@ -211,6 +221,7 @@ class RepositoryIdentityProvider(IdentityProvider):
         session_max_seconds: int = 0,
         challenge_seconds: int = 600,
         cache: Cache | None = None,
+        session_limit: SessionLimit | None = None,
     ) -> None:
         if len(jwt_secret) < MIN_SECRET_LENGTH:
             raise ValueError(f"The signing secret needs at least {MIN_SECRET_LENGTH} characters.")
@@ -242,12 +253,22 @@ class RepositoryIdentityProvider(IdentityProvider):
         self._reset_mail = reset_mail
         self._sessions = sessions
         self._sessions_per_kind = sessions_per_kind
+        self._session_limit = session_limit
         self._session_max = session_max_seconds
         self._challenge_seconds = challenge_seconds
         self._cache = cache
 
     def use_reset_mail(self, reset_mail: ResetMail) -> None:
         self._reset_mail = reset_mail
+
+    def use_session_limit(self, session_limit: SessionLimit) -> None:
+        self._session_limit = session_limit
+
+    async def _limit_of(self, username: str, kind: str) -> int:
+        """The sessions of that kind this user may have open; 0 is no limit."""
+        if self._sessions_per_kind <= 0 or self._session_limit is None:
+            return self._sessions_per_kind
+        return await self._session_limit(username, kind)
 
     async def _hash(self, password: str) -> str:
         return await asyncio.to_thread(hash_password, password, self._cost)
@@ -614,16 +635,27 @@ class RepositoryIdentityProvider(IdentityProvider):
 
     async def _open_or_ask(self, user: IdentityUser, request: SessionRequest) -> LoginStart:
         origin = request.origin
-        if origin is None or self._sessions_per_kind <= 0:
+        limit = await self._limit_of(user.username, origin.kind) if origin is not None else 0
+        if origin is None or limit <= 0:
             return LoginStart(login=await self._open_session(user, request))
         rows = [row for row in await self._open_rows(user.username) if row.session_id != request.replaces]
         rivals = [row for row in rows if row.kind == origin.kind]
-        if len(rivals) < self._sessions_per_kind:
+        if len(rivals) < limit:
             return LoginStart(login=await self._open_session(user, request))
-        closing = rivals[0]
-        staying = tuple(_open_session_view(row) for row in reversed(rows) if row is not closing)
-        kept = replace(request, closing=closing.session_id, mark=await self._second_step_mark(user))
-        replacement = SessionReplacement(origin=origin, closing=_open_session_view(closing), staying=staying)
+        closing, *others = rivals[: len(rivals) - limit + 1]
+        leaving = {closing.session_id, *(row.session_id for row in others)}
+        kept = replace(
+            request,
+            closing=closing.session_id,
+            also_closing=tuple(row.session_id for row in others),
+            mark=await self._second_step_mark(user),
+        )
+        replacement = SessionReplacement(
+            origin=origin,
+            closing=_open_session_view(closing),
+            staying=tuple(_open_session_view(row) for row in reversed(rows) if row.session_id not in leaving),
+            also_closing=tuple(_open_session_view(row) for row in others),
+        )
         return LoginStart(challenge=await self._challenge(user, SecondFactorStep.SESSION, kept, replacement))
 
     async def _open_session(self, user: IdentityUser, request: SessionRequest = ANY_SESSION) -> LoginResult:
@@ -663,10 +695,11 @@ class RepositoryIdentityProvider(IdentityProvider):
                 ends_at=ends_at,
             )
         )
-        if self._sessions_per_kind <= 0:
+        limit = await self._limit_of(username, origin.kind)
+        if limit <= 0:
             return
         open_now = [row for row in await self._open_rows(username) if row.kind == origin.kind]
-        for row in open_now[: -self._sessions_per_kind]:
+        for row in open_now[:-limit]:
             await self._close(username, row.session_id)
 
     async def authenticate_user(
@@ -720,7 +753,8 @@ class RepositoryIdentityProvider(IdentityProvider):
         if taken != 1:
             raise _expired_challenge()
         await self._cache.delete(f"challenge:{answered.challenge_id}")
-        await self._close(user.username, request.closing)
+        for session_id in (request.closing, *request.also_closing):
+            await self._close(user.username, session_id)
         return await self._entered(user, await self._open_session(user, request), request)
 
     async def _entered(self, user: IdentityUser, login: LoginResult, request: SessionRequest) -> SecondFactorLogin:

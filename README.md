@@ -758,6 +758,11 @@ if start.challenge is not None and start.challenge.step is SecondFactorStep.SESS
   `complete_login` it comes in `challenge`, with `login` empty. `replace_session` closes it and
   opens the new one; it serves once, expires like the other steps and works if the other session
   had already closed. `authenticate_user` answers 403 `SESSION_REPLACEMENT_REQUIRED` instead.
+- **A limit for each user:** `get_identity_provider(settings, session_limit=limit_of)` takes an
+  `async def limit_of(username: str, kind: str) -> int`, asked at every login while
+  `IDENTITY_SESSIONS_PER_KIND` is above `0`; what it returns replaces that number, and `0` is no
+  limit for that user and kind. A lower limit closes nothing until the next login of that kind;
+  the sessions over it that leave with the idlest come in `replacement.also_closing`.
 - **Two logins at once** do not go over the limit: each one records its session and then closes the
   spare ones, from the idlest.
 - **Same browser:** with its refresh token in `session_token`, the session it already had is

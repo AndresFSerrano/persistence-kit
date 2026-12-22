@@ -62,11 +62,15 @@ class OpenSession:
 
 @dataclass(frozen=True)
 class SessionReplacement:
-    """The session that has to close for a new one from `origin`, and the ones that stay open."""
+    """The session that has to close for a new one from `origin`, and the ones that stay open.
+
+    `also_closing` has more only when the limit went down with sessions already open.
+    """
 
     origin: SessionOrigin
     closing: OpenSession
     staying: tuple[OpenSession, ...] = ()
+    also_closing: tuple[OpenSession, ...] = ()
 
 
 @dataclass(frozen=True)
