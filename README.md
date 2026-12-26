@@ -313,6 +313,7 @@ add, not an obscure `ImportError`.
 | `cache/` | Key-value cache with TTL and atomic counters: memory, Mongo or DynamoDB |
 | `mail/` | Outbound mail through an SMTP relay, with templates that live in the app |
 | `excel/` | Writes `.xlsx` workbooks with several sheets and real dates, and reads the tables of an `.xlsx` or a CSV |
+| `work_queue/`, `events/` | Jobs attended in order, with retries and fair turns, and events between processes and services ([`docs/work_queue_and_events.md`](docs/work_queue_and_events.md)) |
 | `resilience/` | Circuit breaker, shared by anything that calls out |
 | `observability` | JSON logs with the request context, one access line per request, security events and OpenTelemetry traces (code in `telemetry/`) |
 | `api/` | Reusable FastAPI pieces: error handlers, pagination, rate limiting, encrypted routes |
