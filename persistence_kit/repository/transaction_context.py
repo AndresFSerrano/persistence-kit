@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Hashable, Iterator
+import logging
+from collections.abc import Awaitable, Callable, Hashable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
@@ -10,6 +11,8 @@ from persistence_kit.repository.errors import TransactionNotSupportedError, Tran
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+logger = logging.getLogger(__name__)
 
 
 class RowLocks:
@@ -38,6 +41,8 @@ class Transaction:
         self._connections: dict[AsyncEngine, AsyncConnection] = {}
         self._undo: list[Callable[[], None]] = []
         self._locks: list[tuple[RowLocks, Hashable]] = []
+        self._after_commit: dict[Hashable, Callable[[], Awaitable[None]]] = {}
+        self.closed = False
 
     async def connection(self, engine: AsyncEngine) -> AsyncConnection:
         conn = self._connections.get(engine)
@@ -67,7 +72,18 @@ class Transaction:
         for conn in self._connections.values():
             await conn.rollback()
 
+    def after_commit(self, name: Hashable, action: Callable[[], Awaitable[None]]) -> None:
+        self._after_commit[name] = action
+
+    async def run_after_commit(self) -> None:
+        for action in self._after_commit.values():
+            try:
+                await action()
+            except Exception:
+                logger.exception("after_commit_action_failed")
+
     async def close(self) -> None:
+        self.closed = True
         for locks, key in self._locks:
             locks.release(key, self)
         for conn in self._connections.values():
@@ -88,6 +104,15 @@ def bound(tx: Transaction) -> Iterator[None]:
         yield
     finally:
         _current.reset(token)
+
+
+def defer_until_commit(name: Hashable, action: Callable[[], Awaitable[None]]) -> bool:
+    """Leaves an action for when the open transaction commits; False, without leaving it, when none is open."""
+    tx = _current.get()
+    if tx is None or tx.closed:
+        return False
+    tx.after_commit(name, action)
+    return True
 
 
 def require_transaction() -> Transaction:

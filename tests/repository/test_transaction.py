@@ -15,6 +15,7 @@ from persistence_kit.repository import (
     SqlDataclassMapper,
     TransactionNotSupportedError,
     TransactionRequiredError,
+    after_commit,
     build_table_from_dataclass,
     idempotency,
     transaction,
@@ -500,3 +501,47 @@ async def test_mongo_and_dynamo_cannot_keep_idempotency_keys(monkeypatch, databa
     with pytest.raises(TransactionNotSupportedError):
         async with transaction(idempotency_key=action_key()):
             pass
+
+
+@pytest.mark.asyncio
+async def test_what_is_left_for_the_commit_runs_once_after_it_and_never_if_it_fails():
+    seen = []
+
+    def noted(name: str):
+        async def act() -> None:
+            seen.append(name)
+
+        return act
+
+    await after_commit("a", noted("outside"))
+    with pytest.raises(Boom):
+        async with transaction():
+            await after_commit("a", noted("undone"))
+            raise Boom
+    async with transaction():
+        async with transaction():
+            await after_commit("a", noted("replaced"))
+        await after_commit("a", noted("last"))
+        await after_commit("b", noted("other"))
+        inside = list(seen)
+
+    assert inside == ["outside"]
+    assert seen == ["outside", "last", "other"]
+
+
+@pytest.mark.asyncio
+async def test_an_action_that_fails_after_the_commit_neither_undoes_it_nor_stops_the_others():
+    counters, seen = await memory_counters(), []
+
+    async def fails() -> None:
+        raise Boom
+
+    async def works() -> None:
+        seen.append((await counters.get("resolution")).value)
+
+    async with transaction():
+        await counters.update(Counter(id="resolution", value=7))
+        await after_commit("a", fails)
+        await after_commit("b", works)
+
+    assert seen == [7]

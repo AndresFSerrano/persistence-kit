@@ -12,6 +12,7 @@ from .app_settings import (
 )
 from .constants import Database
 from .parsers import split_csv_list
+from .queue_settings import EventsBackend, QueueBackend, QueueWorkerPlace
 from .repo_settings import RepoSettings
 
 __all__ = [
@@ -28,4 +29,7 @@ __all__ = [
     "DEFAULT_MEMORY_JWT_ISSUER",
     "DEFAULT_MEMORY_JWT_TTL_SECONDS",
     "PersistenceKitSettings",
+    "QueueBackend",
+    "QueueWorkerPlace",
+    "EventsBackend",
 ]

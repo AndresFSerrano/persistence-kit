@@ -5,6 +5,7 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import NoDecode, SettingsConfigDict
 
 from persistence_kit.settings.cache_settings import CacheBackend, CacheSettings
+from persistence_kit.settings.queue_settings import EventsBackend, QueueBackend, QueueWorkerPlace
 from persistence_kit.settings.repo_settings import RepoSettings
 from persistence_kit.settings.parsers import parse_str_map, split_csv_list
 
@@ -144,6 +145,25 @@ class PersistenceKitSettings(RepoSettings):
     rest_default_verify_tls: bool = True
     rest_default_user_agent: str | None = None
     rest_service_urls: dict[str, str] = {}
+
+    # Work queue and events
+    queue_backend: QueueBackend = QueueBackend.REPOSITORY
+    queue_worker: QueueWorkerPlace = QueueWorkerPlace.INSIDE
+    queue_min_slots: int = Field(default=4, ge=1)
+    queue_max_slots: int = Field(default=20, ge=1)
+    queue_group_share: float = Field(default=0.8, gt=0, le=1)
+    queue_slow_seconds: float = Field(default=25.0, gt=0)
+    queue_round_seconds: float = Field(default=2.0, gt=0)
+    queue_held_seconds: float = Field(default=60.0, gt=0)
+    queue_stop_seconds: float = Field(default=8.0, ge=0)
+    queue_attempts: int = Field(default=5, ge=1)
+    queue_failed_days: float = Field(default=7.0, gt=0)
+    queue_state_seconds: float = Field(default=60.0, gt=0)
+    queue_group_field: str = "group_id"
+    queue_sealing_secret: str | None = None
+    queue_sealing_keys: str = ""
+    events_backend: EventsBackend | None = None
+    events_channel: str = "service_events"
 
     encrypted_type: EncryptedType = EncryptedType.MEMORY
     encrypted_private_key: str = ""
