@@ -794,6 +794,23 @@ unknown, locked or disabled user gets the same error as in the login (401 `INVAL
 answers 403 `SECOND_FACTOR_REQUIRED` and opens nothing. `isinstance(identity, TrustedSessionOpener)`
 says whether a provider can do it.
 
+When a person signs in that way (Google, for example), use
+`start_trusted_login(username=..., device_token=..., origin=..., session_token=...)`. It replaces only
+the password: the answer is the same `LoginStart` as in `start_login`, with the session or with the
+step that is missing, so the second factor and the limit of sessions stay in place.
+`isinstance(identity, TrustedLoginStarter)` says whether a provider can do it. Look the user up by the
+identifier of the external account that they linked, never by the email it brings, and answer every
+failure the same, or the login tells which emails have an account.
+
+Before linking or unlinking that external account, ask for the password again with
+`confirm_credentials(username=..., password=..., code=...)`: it opens nothing, answers 400
+`INVALID_CURRENT_PASSWORD` to a wrong password and, with the second factor on, also spends a code of
+the app.
+
+`sign_up_user` hashes the password before looking for the email, so an email that already has an
+account takes as long as a new one. With `IDENTITY_LOCKOUT_ATTEMPTS=0` a wrong password writes nothing, so it takes the same time with a
+known email and with an unknown one.
+
 ### Auth rate limit
 
 ```python

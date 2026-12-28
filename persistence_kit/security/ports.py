@@ -207,6 +207,20 @@ class TrustedSessionOpener(Protocol):
     async def open_trusted_session(self, *, username: str, origin: SessionOrigin | None = None) -> LoginResult: ...
 
 
+@runtime_checkable
+class TrustedLoginStarter(Protocol):
+    async def start_trusted_login(
+        self,
+        *,
+        username: str,
+        device_token: str | None = None,
+        origin: SessionOrigin | None = None,
+        session_token: str | None = None,
+    ) -> LoginStart: ...
+
+    async def confirm_credentials(self, *, username: str, password: str, code: str = "") -> None: ...
+
+
 class TokenVerifier(Protocol):
     def verify(self, token: str) -> dict[str, Any]: ...
 

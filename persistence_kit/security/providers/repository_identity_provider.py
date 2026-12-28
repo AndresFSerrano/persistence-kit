@@ -87,6 +87,10 @@ def _invalid_reset() -> HTTPException:
     return _error(status.HTTP_400_BAD_REQUEST, "INVALID_RESET_REQUEST", "Código inválido o expirado. Solicita uno nuevo.")
 
 
+def _wrong_current_password() -> HTTPException:
+    return _error(status.HTTP_400_BAD_REQUEST, "INVALID_CURRENT_PASSWORD", "La contraseña actual no coincide.")
+
+
 def _expired_challenge() -> HTTPException:
     return _error(
         status.HTTP_401_UNAUTHORIZED, "SECOND_FACTOR_EXPIRED", "La verificación venció. El ingreso empieza de nuevo."
@@ -491,6 +495,7 @@ class RepositoryIdentityProvider(IdentityProvider):
         if not local or not at or "." not in domain:
             raise _error(status.HTTP_400_BAD_REQUEST, "INVALID_EMAIL", "El correo no es válido.")
         self._check_password(password)
+        password_hash = await self._hash(password)
         if await self._user(normalized) is not None:
             raise _error(status.HTTP_409_CONFLICT, "USER_EXISTS", "El usuario ya está registrado.")
         creator = _clean(created_by)
@@ -498,7 +503,7 @@ class RepositoryIdentityProvider(IdentityProvider):
             IdentityUser(
                 username=normalized,
                 email=normalized,
-                password_hash=await self._hash(password),
+                password_hash=password_hash,
                 created_at=self._clock(),
                 given_name=_clean(given_name),
                 family_name=_clean(family_name),
@@ -550,11 +555,7 @@ class RepositoryIdentityProvider(IdentityProvider):
         now = self._clock()
         self._refuse_locked(user, now)
         if not await self._verify(password, user.password_hash):
-            user.failed_attempts += 1
-            if self._lockout_attempts > 0 and user.failed_attempts >= self._lockout_attempts:
-                user.locked_until = now + self._lockout_seconds
-                user.failed_attempts = 0
-            await self._users.update(user)
+            await self._count_failure(user, now)
             raise _invalid_credentials()
         if not user.enabled:
             raise _disabled()
@@ -565,6 +566,16 @@ class RepositoryIdentityProvider(IdentityProvider):
             user.password_hash = await self._hash(password)
         await self._users.update(user)
         return user
+
+    async def _count_failure(self, user: IdentityUser, now: float) -> None:
+        """Without a lockout nothing is written, so a known email takes no longer than an unknown one."""
+        if self._lockout_attempts <= 0:
+            return
+        user.failed_attempts += 1
+        if user.failed_attempts >= self._lockout_attempts:
+            user.locked_until = now + self._lockout_seconds
+            user.failed_attempts = 0
+        await self._users.update(user)
 
     def _session_request(
         self, user: IdentityUser, origin: SessionOrigin | None, session_token: str | None = None
@@ -720,25 +731,46 @@ class RepositoryIdentityProvider(IdentityProvider):
         session_token: str | None = None,
     ) -> LoginStart:
         user = await self._check_credentials(email=email, password=password)
-        return await self._open_or_ask(user, self._session_request(user, origin, session_token))
+        return await self._first_step(user, self._session_request(user, origin, session_token), device_token)
+
+    async def _first_step(self, user: IdentityUser, request: SessionRequest, device_token: str | None) -> LoginStart:
+        return await self._open_or_ask(user, request)
 
     async def _second_factor_applies(self, user: IdentityUser) -> bool:
         return False
 
-    async def open_trusted_session(self, *, username: str, origin: SessionOrigin | None = None) -> LoginResult:
+    async def _trusted_user(self, username: str) -> IdentityUser:
         user = await self._user(username)
         if user is None:
             raise _invalid_credentials()
-        now = self._clock()
-        self._refuse_locked(user, now)
+        self._refuse_locked(user, self._clock())
         if not user.enabled:
             raise _disabled()
-        if await self._second_factor_applies(user):
-            raise _second_factor_required()
+        return user
+
+    async def _mark_login(self, user: IdentityUser) -> None:
         user.failed_attempts = 0
         user.locked_until = 0.0
-        user.last_login_at = now
+        user.last_login_at = self._clock()
         await self._users.update(user)
+
+    async def start_trusted_login(
+        self,
+        *,
+        username: str,
+        device_token: str | None = None,
+        origin: SessionOrigin | None = None,
+        session_token: str | None = None,
+    ) -> LoginStart:
+        user = await self._trusted_user(username)
+        await self._mark_login(user)
+        return await self._first_step(user, self._session_request(user, origin, session_token), device_token)
+
+    async def open_trusted_session(self, *, username: str, origin: SessionOrigin | None = None) -> LoginResult:
+        user = await self._trusted_user(username)
+        if await self._second_factor_applies(user):
+            raise _second_factor_required()
+        await self._mark_login(user)
         started = await self._open_or_ask(user, self._session_request(user, origin))
         if started.login is None:
             raise _replacement_required()
@@ -895,7 +927,7 @@ class RepositoryIdentityProvider(IdentityProvider):
         if user is None:
             raise _invalid_token()
         if not await self._verify(current_password, user.password_hash):
-            raise _error(status.HTTP_400_BAD_REQUEST, "INVALID_CURRENT_PASSWORD", "La contraseña actual no coincide.")
+            raise _wrong_current_password()
         self._check_password(new_password)
         if new_password == current_password:
             raise _error(
@@ -903,6 +935,11 @@ class RepositoryIdentityProvider(IdentityProvider):
             )
         await self._set_password(user, new_password)
         return PasswordChangeResult(message="Contraseña actualizada correctamente.")
+
+    async def confirm_credentials(self, *, username: str, password: str, code: str = "") -> None:
+        user = await self._require_user(username)
+        if not await self._verify(password, user.password_hash):
+            raise _wrong_current_password()
 
     async def _codes_of(self, username: str) -> list[IdentityResetCode]:
         return list(await self._reset_codes.list_by_fields({"username": username}, limit=None))
