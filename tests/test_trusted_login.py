@@ -177,6 +177,20 @@ async def test_with_a_second_factor_the_code_is_confirmed_too_and_only_once(cloc
     assert without.status_code == again.status_code == 400
 
 
+@pytest.mark.asyncio
+async def test_inside_a_session_the_code_alone_confirms_who_it_is(clock):
+    provider = _second_factor(clock)
+    await _user(provider)
+    secret, _ = await _linked(provider, clock)
+    code = totp_code(secret, current_step(clock()))
+
+    blank = await _refused(provider.confirm_second_factor(username=USERNAME, code=""))
+    await provider.confirm_second_factor(username=USERNAME, code=code)
+    again = await _refused(provider.confirm_second_factor(username=USERNAME, code=code))
+
+    assert blank.status_code == again.status_code == 400
+
+
 def test_only_the_repository_providers_start_trusted_logins(clock):
     assert isinstance(_provider(clock), TrustedLoginStarter)
     assert isinstance(_second_factor(clock), TrustedLoginStarter)

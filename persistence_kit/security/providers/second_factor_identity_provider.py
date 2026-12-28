@@ -378,6 +378,9 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
 
     async def confirm_credentials(self, *, username: str, password: str, code: str = "") -> None:
         await super().confirm_credentials(username=username, password=password)
+        await self.confirm_second_factor(username=username, code=code)
+
+    async def confirm_second_factor(self, *, username: str, code: str) -> None:
         factor = await self._required_factor(_normalized(username))
         await self._spend_code(factor, code, recovery_allowed=False)
 
