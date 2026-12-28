@@ -805,7 +805,8 @@ failure the same, or the login tells which emails have an account.
 Before linking or unlinking that external account, ask for the password again with
 `confirm_credentials(username=..., password=..., code=...)`: it opens nothing, answers 400
 `INVALID_CURRENT_PASSWORD` to a wrong password and, with the second factor on, also spends a code of
-the app.
+the app. Inside a session, `confirm_second_factor(username=..., code=...)` spends the code alone, without
+asking for the password.
 
 `sign_up_user` hashes the password before looking for the email, so an email that already has an
 account takes as long as a new one. With `IDENTITY_LOCKOUT_ATTEMPTS=0` a wrong password writes nothing, so it takes the same time with a
