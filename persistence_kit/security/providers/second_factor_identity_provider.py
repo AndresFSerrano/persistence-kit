@@ -269,17 +269,7 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
     async def _second_factor_applies(self, user: IdentityUser) -> bool:
         return True
 
-    async def start_login(
-        self,
-        *,
-        email: str,
-        password: str,
-        device_token: str | None = None,
-        origin: SessionOrigin | None = None,
-        session_token: str | None = None,
-    ) -> LoginStart:
-        user = await self._check_credentials(email=email, password=password)
-        request = self._session_request(user, origin, session_token)
+    async def _first_step(self, user: IdentityUser, request: SessionRequest, device_token: str | None) -> LoginStart:
         if await self._factor(user.username) is None:
             return LoginStart(challenge=await self._challenge(user, SecondFactorStep.ENROLL, request))
         if await self._trusted_device(user, device_token) is not None:
@@ -385,6 +375,11 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
             return frozenset()
         rows = await self._second_factors.list_by_fields({"username": wanted}, limit=None)
         return frozenset(row.username for row in rows)
+
+    async def confirm_credentials(self, *, username: str, password: str, code: str = "") -> None:
+        await super().confirm_credentials(username=username, password=password)
+        factor = await self._required_factor(_normalized(username))
+        await self._spend_code(factor, code, recovery_allowed=False)
 
     async def renew_recovery_codes(self, *, username: str, code: str) -> tuple[str, ...]:
         factor = await self._required_factor(_normalized(username))
