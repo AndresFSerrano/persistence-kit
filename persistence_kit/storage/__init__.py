@@ -24,10 +24,13 @@ _ROUTE_EXPORTS = {
     "build_local_export_storage_router",
     "serve_local_export",
     "serve_media_object",
+    "serve_image_copy",
     "serve_local_media",
     "guess_export_media_type",
 }
 _S3_EXPORTS = {"S3ObjectStorage", "S3ExportStorageProvider"}
+_IMAGE_EXPORTS = {"reduce_image"}
+_COPY_EXPORTS = {"ImageCopy", "ReductionLimits", "read_image_copy"}
 _MEDIA_EXPORTS = {"MediaStorage"}
 _CDN_EXPORTS = {"CloudFrontUrlSigner"}
 
@@ -54,12 +57,17 @@ __all__ = [
     "get_export_storage",
     "MediaStorage",
     "build_media_storage",
+    "ImageCopy",
+    "ReductionLimits",
+    "read_image_copy",
+    "reduce_image",
     "SettingsProvider",
     "CurrentUserDependency",
     "ExportDownloadAuthorizer",
     "build_local_export_storage_router",
     "serve_local_export",
     "serve_media_object",
+    "serve_image_copy",
     "serve_local_media",
     "guess_export_media_type",
 ]
@@ -82,6 +90,18 @@ def __getattr__(name: str):
         from persistence_kit.storage import s3
 
         value = getattr(s3, name)
+        globals()[name] = value
+        return value
+    if name in _IMAGE_EXPORTS:
+        from persistence_kit.storage import images
+
+        value = getattr(images, name)
+        globals()[name] = value
+        return value
+    if name in _COPY_EXPORTS:
+        from persistence_kit.storage import image_copies
+
+        value = getattr(image_copies, name)
         globals()[name] = value
         return value
     if name in _MEDIA_EXPORTS:

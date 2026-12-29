@@ -171,6 +171,17 @@ class MediaStorage:
     async def delete(self, key: str) -> None:
         await self._storage.delete(key)
 
+    @staticmethod
+    def copies_scope(key: str) -> str:
+        return f"{key}.widths/"
+
+    def copy_key(self, key: str, width: int) -> str:
+        return f"{self.copies_scope(key)}{width}.webp"
+
+    async def delete_with_copies(self, key: str) -> None:
+        await self.delete(key)
+        await self.remove_scope_dir(self.copies_scope(key))
+
     async def generate_presigned_url(self, key: str, expires_in: int = 3600) -> str:
         return await self._storage.generate_presigned_url(key, expires_in=expires_in)
 
