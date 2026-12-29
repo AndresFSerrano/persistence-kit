@@ -139,6 +139,16 @@ def test_an_image_with_too_many_pixels_is_not_decoded():
     assert reduce_image(data, "image/png", 320, max_decoded_pixels=800 * 400 - 1) is None
 
 
+def test_a_transparent_image_counts_twice():
+    limit = 800 * 400
+
+    assert reduce_image(clear_png(), "image/png", 320, max_decoded_pixels=limit) is None
+    assert reduce_image(clear_png(), "image/png", 320, max_decoded_pixels=limit * 2)
+    assert reduce_image(
+        encoded(two_halves((800, 400)), "PNG"), "image/png", 320, max_decoded_pixels=limit
+    )
+
+
 def test_a_large_jpeg_passes_when_it_is_decoded_smaller_and_a_progressive_one_does_not():
     image = two_halves((1600, 800))
     limit = 400 * 200

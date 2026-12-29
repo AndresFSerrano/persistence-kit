@@ -565,7 +565,8 @@ Take the width from an enum of yours: every width somebody may ask for is one mo
   place of the copy. The copy is still made. An original that does not exist is a 404.
 - `ReductionLimits` holds `quality` (80), `patience_seconds` (5), `max_pixels` (64 million)
   and `max_decoded_pixels` (16 million), the one that bounds memory: a baseline JPEG is
-  decoded already smaller, so it passes with more pixels than a PNG or a progressive JPEG.
+  decoded already smaller, so it passes with more pixels than a PNG or a progressive JPEG. A pixel of an image
+  with transparency counts twice, because reducing it takes twice the memory.
 - `media.delete_with_copies(key)` deletes the original and its copies. `delete(key)` leaves
   the copies; `remove_scope_dir(scope)` removes both.
 

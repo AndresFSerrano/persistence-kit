@@ -18,6 +18,7 @@ DEFAULT_QUALITY = 80
 DEFAULT_MAX_PIXELS = 64_000_000
 DEFAULT_MAX_DECODED_PIXELS = 16_000_000
 DETAIL_MARGIN = 2
+TRANSPARENT_COST = 2
 ORIENTATION_TAG = 0x0112
 UPRIGHT = 1
 TURNS = {
@@ -79,7 +80,8 @@ def _reduced(
         return None
     if image_format != JPEG_FORMAT and getattr(image, "n_frames", 1) > 1:
         return None
-    if image_format != JPEG_FORMAT and image.width * image.height > max_decoded_pixels:
+    cost = TRANSPARENT_COST if image.has_transparency_data else 1
+    if image_format != JPEG_FORMAT and image.width * image.height * cost > max_decoded_pixels:
         return None
     orientation = image.getexif().get(ORIENTATION_TAG, UPRIGHT)
     size = _reduced_size(image.size, width, orientation in SIDEWAYS)
