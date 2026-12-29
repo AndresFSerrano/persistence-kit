@@ -17,10 +17,13 @@ from persistence_kit.storage.content_types import is_inline_content, is_sandboxe
 from persistence_kit.storage.contracts import DEFAULT_CONTENT_TYPE
 from persistence_kit.storage.errors import StorageConfigError, StorageNotFoundError
 from persistence_kit.storage.factory import get_export_storage
+from persistence_kit.storage.image_copies import DEFAULT_LIMITS, ReductionLimits, read_image_copy
+from persistence_kit.storage.images import WEBP_CONTENT_TYPE
 from persistence_kit.storage.local import LocalExportStorageProvider, LocalObjectStorage
 from persistence_kit.storage.media import MediaStorage
 
 SettingsProvider = Callable[[], PersistenceKitSettings]
+WAITING_CACHE_CONTROL = "public, max-age=60"
 NOSNIFF_HEADERS = {"X-Content-Type-Options": "nosniff"}
 SANDBOX_POLICY = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox"
 SANDBOXED_HEADERS = {**NOSNIFF_HEADERS, "Content-Security-Policy": SANDBOX_POLICY}
@@ -164,6 +167,26 @@ async def serve_media_object(
         presigned_url = await storage.generate_presigned_url(key)
         return RedirectResponse(url=presigned_url, headers=NOSNIFF_HEADERS)
     return await _proxied_response(storage, key, media_type)
+
+
+async def serve_image_copy(
+    storage: MediaStorage,
+    key: str,
+    width: int,
+    *,
+    cache_control: str,
+    waiting_cache_control: str = WAITING_CACHE_CONTROL,
+    limits: ReductionLimits = DEFAULT_LIMITS,
+) -> Response:
+    copy = await read_image_copy(storage, key, width, limits=limits)
+    if copy.data is None:
+        response = await serve_media_object(storage, key, redirect=False)
+    else:
+        response = Response(
+            content=copy.data, media_type=WEBP_CONTENT_TYPE, headers=dict(NOSNIFF_HEADERS)
+        )
+    response.headers["Cache-Control"] = cache_control if copy.settled else waiting_cache_control
+    return response
 
 
 async def serve_local_media(

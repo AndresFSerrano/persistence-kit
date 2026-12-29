@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
 from urllib.parse import quote
+from uuid import uuid4
 
 from persistence_kit.storage.contracts import DEFAULT_CONTENT_TYPE
 from persistence_kit.storage.errors import StorageNotFoundError, StoragePathError
@@ -94,9 +95,20 @@ class LocalObjectStorage:
         content_type: str = DEFAULT_CONTENT_TYPE,
     ) -> str:
         destination = self.get_file_path(key)
-        await asyncio.to_thread(destination.write_bytes, data)
+        await asyncio.to_thread(self._write_whole, destination, data)
         await self._save_content_type(destination, content_type)
         return key
+
+    def _write_whole(self, destination: Path, data: bytes) -> None:
+        partial = self._content_types_dir / f"{uuid4().hex}.partial"
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            partial.write_bytes(data)
+            partial.replace(destination)
+        except PermissionError:
+            destination.write_bytes(data)
+        finally:
+            partial.unlink(missing_ok=True)
 
     async def upload_file(
         self,

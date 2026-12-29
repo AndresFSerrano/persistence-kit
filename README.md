@@ -285,6 +285,7 @@ pip install "persistence-kit[api,security,restclient]"
 | `storage-s3` | S3 object storage adapter | boto3 |
 | `storage-cdn` | CloudFront signed URLs for media on S3 | boto3, cryptography |
 | `storage-routes` | FastAPI route to serve local exports | fastapi, python-multipart |
+| `images` | Images reduced to a width, kept as WebP copies | pillow |
 | `dynamodb` | DynamoDB repository backend | boto3 |
 | `sqlite` | SQLite repository backend, for an app that runs on one machine | aiosqlite |
 | `restclient` | The REST client and its cache | httpx |
@@ -292,7 +293,7 @@ pip install "persistence-kit[api,security,restclient]"
 | `mail` | Mail templates rendered with Jinja2 (sending itself needs no extra) | jinja2 |
 | `tracing` | A span for every REST call, inside the request's trace | opentelemetry-api |
 | `observability` | Traces of FastAPI, SQLAlchemy and httpx exported over OTLP/HTTP (the logs and the request context need no extra) | fastapi, opentelemetry-sdk, opentelemetry-exporter-otlp-proto-http, opentelemetry-instrumentation-fastapi, -sqlalchemy, -httpx |
-| `testing` | Everything the test suite needs | fastapi, pyjwt, httpx, python-multipart, cryptography, jinja2, aiosqlite and the `observability` packages |
+| `testing` | Everything the test suite needs | fastapi, pyjwt, httpx, python-multipart, cryptography, jinja2, aiosqlite, pillow and the `observability` packages |
 | `all` | Every optional capability | all of the above |
 
 Importing `persistence_kit` never loads an optional dependency by itself. Ask for
@@ -535,6 +536,45 @@ redirecting, with the same type rules and a 404 for a missing key. Use it when t
 front fetches the file with `fetch` and its Content-Security-Policy only allows
 `connect-src 'self'`: the browser blocks the redirect to the bucket, and the bucket
 needs no CORS.
+
+#### Images reduced to a width
+
+`serve_image_copy(storage, key, width, cache_control=...)` answers the image stored under
+`key` as WebP, reduced to `width` and never enlarged. The first request makes the copy and
+keeps it beside the original, under `<key>.widths/<width>.webp`; the next ones only read
+it. The original is never touched. Needs `[images]`. Since 3.44.0.
+
+```python
+@router.get("/avatars/{width}/{key:path}")
+async def read_avatar(width: AvatarWidth, key: str):
+    return await serve_image_copy(
+        avatars, key, width, cache_control="public, max-age=31536000, immutable"
+    )
+```
+
+Take the width from an enum of yours: every width somebody may ask for is one more file.
+
+- Transparency and the color profile stay, the EXIF orientation is applied to the pixels,
+  and the rest of the metadata is left out.
+- SVG, GIF, animated PNG and WebP, CMYK, damaged files, a WebP that is already narrow and
+  images over the pixel limits are answered as they were stored.
+- Each process reduces one image at a time, in a thread. Requests for the same copy share
+  the work. Two processes may both make it; the content is the same and it is written whole.
+- When the copy takes longer than `patience_seconds` or the storage fails, the original is
+  answered with `waiting_cache_control`, 60 seconds by default, so no cache keeps it in
+  place of the copy. The copy is still made. An original that does not exist is a 404.
+- `ReductionLimits` holds `quality` (80), `patience_seconds` (5), `max_pixels` (64 million)
+  and `max_decoded_pixels` (16 million), the one that bounds memory: a baseline JPEG is
+  decoded already smaller, so it passes with more pixels than a PNG or a progressive JPEG.
+- `media.delete_with_copies(key)` deletes the original and its copies. `delete(key)` leaves
+  the copies; `remove_scope_dir(scope)` removes both.
+
+`read_image_copy(storage, key, width)` gives the bytes without a response, and
+`reduce_image(data, content_type, width)` only reduces: it returns WebP bytes, or `None`
+when the image cannot be reduced.
+
+`LocalObjectStorage.upload` writes the file aside and then puts it in place, so whoever
+reads it meanwhile sees the old one or the new one, never half of it.
 
 #### Private media behind CloudFront
 
