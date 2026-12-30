@@ -538,3 +538,61 @@ async def test_the_factory_keeps_the_second_factor_in_the_database_of_the_app(sq
     assert EMAIL.encode() in stored
     for hidden in (secret, done.device_token, *done.recovery_codes):
         assert hidden.encode() not in stored
+
+
+@pytest.mark.asyncio
+async def test_a_browser_that_starts_over_keeps_the_key_it_already_linked(clock):
+    provider = _provider(clock)
+    await _user(provider)
+    first = await provider.start_enrollment(challenge_token=(await _challenge(provider)).token)
+    clock.advance(1200)
+
+    again = await _challenge(provider)
+    second = await provider.start_enrollment(challenge_token=again.token, kept_token=first.kept_token)
+    done = await provider.confirm_enrollment(
+        challenge_token=again.token, code=_code(first.secret, clock), kept_token=second.kept_token
+    )
+
+    assert second.secret == first.secret and second.uri == first.uri
+    assert first.kept_seconds == 3600 and 2398 <= second.kept_seconds <= 2400
+    assert done.login is not None
+
+
+@pytest.mark.asyncio
+async def test_a_key_is_only_kept_for_its_browser_its_user_and_its_hour(clock):
+    provider = _provider(clock)
+    await _user(provider)
+    other = await _user(provider, "luis.mora@example.org")
+    first = await provider.start_enrollment(challenge_token=(await _challenge(provider)).token)
+    elsewhere = await _challenge(provider)
+    foreign = await _challenge(provider, other)
+
+    secrets = [
+        (await provider.start_enrollment(challenge_token=elsewhere.token)).secret,
+        (await provider.start_enrollment(challenge_token=elsewhere.token, kept_token="no-es-un-token")).secret,
+        (await provider.start_enrollment(challenge_token=elsewhere.token, kept_token=elsewhere.token)).secret,
+        (await provider.start_enrollment(challenge_token=foreign.token, kept_token=first.kept_token)).secret,
+    ]
+    refused = await _refused(
+        provider.confirm_enrollment(challenge_token=elsewhere.token, code=_code(first.secret, clock))
+    )
+    clock.advance(3001)
+    late = await _challenge(provider)
+    renewed = await provider.start_enrollment(challenge_token=late.token, kept_token=first.kept_token)
+
+    assert first.secret not in secrets
+    assert refused == (400, "INVALID_SECOND_FACTOR_CODE")
+    assert renewed.secret != first.secret and renewed.kept_seconds == 3600
+
+
+@pytest.mark.asyncio
+async def test_the_token_that_keeps_a_key_opens_nothing_by_itself(clock):
+    provider = _provider(clock)
+    await _user(provider)
+    enrollment = await provider.start_enrollment(challenge_token=(await _challenge(provider)).token)
+
+    refused = await _refused(provider.start_enrollment(challenge_token=enrollment.kept_token))
+
+    assert refused[0] == 401
+    with pytest.raises(HTTPException):
+        await provider.verify_access_token(access_token=enrollment.kept_token)

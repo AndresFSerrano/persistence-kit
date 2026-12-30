@@ -90,8 +90,12 @@ class LoginStart:
 
 @dataclass(frozen=True)
 class SecondFactorEnrollment:
+    """The key to link, and the token that keeps it if the same browser starts over."""
+
     secret: str
     uri: str
+    kept_token: str
+    kept_seconds: int
 
 
 @dataclass(frozen=True)

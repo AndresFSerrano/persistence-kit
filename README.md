@@ -745,6 +745,11 @@ else:
   `SECOND_FACTOR_REQUIRED`, so a forgotten call site cannot skip the second step.
 - **Enrollment:** the first login asks for it. `uri` is the `otpauth://` address to draw as
   a QR and `secret` the same key to type by hand. Nothing is stored until a code confirms it.
+- **Starting over:** each challenge has its own key, so the code of an earlier attempt is
+  refused. Save `enrollment.kept_token` in an http-only cookie for `enrollment.kept_seconds`
+  (an hour) and pass it as `kept_token` to `start_enrollment` and `confirm_enrollment`: that
+  browser keeps the key while it lasts and any other gets a new one. Clear the cookie once the
+  code is confirmed.
 - **Recovery codes:** `confirm_enrollment` returns ten, once. Each opens one session in
   place of the app. `renew_recovery_codes(username=..., code=...)` replaces them and asks for
   a code of the app.
