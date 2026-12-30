@@ -45,6 +45,8 @@ RECOVERY_CODES = 10
 RECOVERY_CODE_LENGTH = 10
 RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEVICE_TOKEN_BYTES = 32
+ENROLLMENT = "enrollment"
+KEPT_ENROLLMENT_SECONDS = 3600
 USED_STEP_SECONDS = TOTP_STEP_SECONDS * (2 * TOTP_DRIFT_STEPS + 2)
 
 
@@ -120,6 +122,7 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
         self._sealer = SecretSealer(sealing_secret)
         self._second_factor_issuer = second_factor_issuer
         self._trusted_device_seconds = trusted_device_seconds
+        self._kept_enrollment_seconds = max(KEPT_ENROLLMENT_SECONDS, 2 * challenge_seconds)
         self._excluded_roles = frozenset(_normalized(role) for role in trusted_device_excluded_roles)
 
     async def _factor(self, username: str) -> IdentitySecondFactor | None:
@@ -187,6 +190,30 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
 
     def _enrollment_secret(self, username: str, challenge_id: str) -> str:
         return encode_totp_secret(self._sealer.derive("enrollment", username, challenge_id, size=TOTP_SECRET_BYTES))
+
+    def _kept_enrollment(self, username: str, token: str | None) -> tuple[str, int] | None:
+        if not token:
+            return None
+        try:
+            payload = self._decode(token, ENROLLMENT)
+        except HTTPException:
+            return None
+        if payload.get("sub") != username:
+            return None
+        return str(payload["jti"]), int(float(payload["exp"]) - self._clock())
+
+    def _enrollment_token(self, username: str, enrollment_id: str) -> str:
+        now = int(self._clock())
+        return self._encode(
+            {
+                "sub": username,
+                "iss": self._issuer,
+                "iat": now,
+                "exp": now + self._kept_enrollment_seconds,
+                "token_use": ENROLLMENT,
+                "jti": enrollment_id,
+            }
+        )
 
     def _attempts_key(self, username: str) -> str:
         return f"attempts:{self._sealer.digest('attempts', username).hex()}"
@@ -276,23 +303,32 @@ class SecondFactorIdentityProvider(RepositoryIdentityProvider):
             return await self._open_or_ask(user, request)
         return LoginStart(challenge=await self._challenge(user, SecondFactorStep.VERIFY, request))
 
-    async def start_enrollment(self, *, challenge_token: str) -> SecondFactorEnrollment:
+    async def start_enrollment(
+        self, *, challenge_token: str, kept_token: str | None = None
+    ) -> SecondFactorEnrollment:
         answered = await self._challenged(challenge_token, SecondFactorStep.ENROLL)
         user = answered.user
         if await self._factor(user.username) is not None:
             raise _already_enrolled()
-        secret = self._enrollment_secret(user.username, answered.challenge_id)
+        kept = self._kept_enrollment(user.username, kept_token)
+        if kept is None or kept[1] <= self._challenge_seconds:
+            token = self._enrollment_token(user.username, answered.challenge_id)
+            kept = answered.challenge_id, self._kept_enrollment_seconds
+        else:
+            token = kept_token
+        secret = self._enrollment_secret(user.username, kept[0])
         uri = provisioning_uri(secret, account=user.email, issuer=self._second_factor_issuer)
-        return SecondFactorEnrollment(secret=secret, uri=uri)
+        return SecondFactorEnrollment(secret=secret, uri=uri, kept_token=token, kept_seconds=kept[1])
 
     async def confirm_enrollment(
-        self, *, challenge_token: str, code: str, trust_device: bool = False
+        self, *, challenge_token: str, code: str, trust_device: bool = False, kept_token: str | None = None
     ) -> SecondFactorLogin:
         answered = await self._challenged(challenge_token, SecondFactorStep.ENROLL)
         user = answered.user
         if await self._factor(user.username) is not None:
             raise _already_enrolled()
-        secret = self._enrollment_secret(user.username, answered.challenge_id)
+        kept = self._kept_enrollment(user.username, kept_token)
+        secret = self._enrollment_secret(user.username, answered.challenge_id if kept is None else kept[0])
         codes, digests = self._new_recovery_codes(user.username)
         factor = IdentitySecondFactor(
             username=user.username,

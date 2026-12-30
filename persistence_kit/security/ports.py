@@ -173,7 +173,9 @@ class SessionProvider(IdentityProvider, Protocol):
 
 
 class SecondFactorProvider(SessionProvider, Protocol):
-    async def start_enrollment(self, *, challenge_token: str) -> SecondFactorEnrollment: ...
+    async def start_enrollment(
+        self, *, challenge_token: str, kept_token: str | None = None
+    ) -> SecondFactorEnrollment: ...
 
     async def confirm_enrollment(
         self,
@@ -181,6 +183,7 @@ class SecondFactorProvider(SessionProvider, Protocol):
         challenge_token: str,
         code: str,
         trust_device: bool = False,
+        kept_token: str | None = None,
     ) -> SecondFactorLogin: ...
 
     async def complete_login(
